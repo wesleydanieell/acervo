@@ -119,3 +119,13 @@ Regras de organização agora são salvas em arquivo nativo da biblioteca, com r
 A fila possui adaptador interno de snapshots lógicos e substituição condicional dos destinos planejados e vínculos de aquisição, sem copiar URLs ou alterar histórico. O journal consegue inspecionar uma etapa interrompida da fila quando dispõe do DownloadManager. A coordenação integral de transições da fila e do executor continua pendente; nenhuma reorganização estrutural está habilitada.
 
 A prévia estrutural também indica colisões físicas projetadas de futuras aquisições, incluindo arquivos movidos, novas pastas ocupando o nome planejado e ancestrais inválidos. Os bloqueios aparecem na interface; a análise não executa operações nem modifica downloads.
+
+A fila já dispõe de reserva exclusiva em memória para o futuro executor: operações comuns e workers de transferência/auto-import impedem a aquisição enquanto estiverem ativos, sem cancelamento automático. A reserva não sobrevive ao reinício; persistência da cerca de recuperação e execução estrutural continuam pendentes.
+
+A coordenação da fila agora possui cerca persistente experimental: durante futura execução, um marcador impede alterações e preserva a fila após reinício até haver evidência terminal compatível. A recuperação e liberação ainda não são expostas ao usuário; executor permanece desabilitado.
+
+A recuperação interna agora reconcilia checkpoints interrompidos de referências JSON existentes e fila quando os bytes persistidos correspondem exatamente às imagens do journal. Divergências bloqueiam o avanço; SQLite e passos físicos ainda exigem validação adicional. Não há aplicação estrutural exposta.
+
+O protocolo interno de recuperação vincula o marcador à identidade física da raiz e permite cancelar uma preparação íntegra comprovadamente não iniciada, sem modificar livros ou pastas. Operações iniciadas ou journals incompletos continuam bloqueados; a interface de recuperação ainda está pendente.
+
+O diagnóstico de recuperação está disponível em Gerenciar → Diagnóstico de recuperação e Downloads → Recuperação. Diferencia bloqueios, indisponibilidade da biblioteca e estados do journal, sem executar mudanças. O usuário pode atualizar a consulta manualmente.

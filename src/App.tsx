@@ -22,6 +22,7 @@ import { DuplicatesCenter } from "./DuplicatesCenter";
 import { MetadataCenter, type CachedMetadata } from "./MetadataCenter";
 import { SmartOrganization } from "./SmartOrganization";
 import { StructuralPlanner } from "./StructuralPlanner";
+import { StructuralDiagnostics } from "./StructuralDiagnostics";
 import { CatalogCenter } from "./CatalogCenter";
 import { SourcesCenter } from "./SourcesCenter";
 import { namingOptions, readNamingPreset, type NamingPreset } from "./download-naming";
@@ -143,6 +144,7 @@ function App() {
   const [contextMenu, setContextMenu] = useState<MenuState | null>(null);
   const [smartRoot,setSmartRoot]=useState("");
   const [structuralRoot,setStructuralRoot]=useState("");
+  const [diagnosticsOpen,setDiagnosticsOpen]=useState(false);
   const [metadataRoot,setMetadataRoot]=useState("");
   const [manualEdit,setManualEdit]=useState<{root:string;file:BookFile}|null>(null);
   const [duplicateRoot,setDuplicateRoot]=useState("");
@@ -807,6 +809,7 @@ ${JSON.stringify(sample, null, 2)}`;
           <div className="page-intro"><div><h1>{currentLabel}</h1><p>{collection ? collection.files.length + " arquivos na biblioteca" : "Nenhuma biblioteca selecionada"}</p></div><div className="page-actions"><ActionMenu label="Gerenciar" icon={<Layers3 size={17}/>} actions={[
             {label:"Duplicatas",icon:<Archive size={17}/>,disabled:!collection||loading,run:()=>setDuplicateRoot(collection?.root??"")},
             {label:"Metadados",icon:<Book size={17}/>,disabled:!collection||loading,run:()=>setMetadataRoot(collection?.root??"")},
+            {label:"Diagnóstico de recuperação",icon:<CircleHelp size={17}/>,run:()=>setDiagnosticsOpen(true)},
             {label:"Planejar estrutura",icon:<FolderTree size={17}/>,disabled:!collection||loading,run:()=>setStructuralRoot(collection?.root??"")},
             {label:"Organizar por JSON",icon:<Layers3 size={17}/>,disabled:!collection||loading,run:()=>openOrganizationDialog()},
           ]}/><button className="button secondary" disabled={!collection||loading} onClick={()=>setSmartRoot(collection?.root??"")}><FolderTree size={17}/> Organizar</button><button className="button primary add-button" disabled={!collection||loading} onClick={() => openFolderDialog(selectedFolder)}><FolderPlus size={18}/> Nova pasta</button></div></div>
@@ -849,6 +852,7 @@ ${JSON.stringify(sample, null, 2)}`;
       {manualEdit&&collection?.root===manualEdit.root&&<ManualMetadataEditor key={manualEdit.root+":"+manualEdit.file.path} root={manualEdit.root} file={manualEdit.file} onClose={()=>setManualEdit(null)} onChanged={async()=>{if(requestedRoot.current===manualEdit.root){await refresh(manualEdit.root);setSelection(null);}}}/> }
       {duplicateRoot && collection?.root===duplicateRoot && <DuplicatesCenter key={duplicateRoot} root={duplicateRoot} folders={collection.folders} initialFolder={selectedFolder} onClose={()=>setDuplicateRoot("")} onInspect={path=>{const entry=libraryEntries.find(item=>item.file?.path===path);if(entry){setDuplicateRoot("");setSelection(entry);}else{setError("Arquivo não encontrado; atualize a biblioteca.");setDuplicateRoot("");}}}/> }
       {metadataRoot && collection?.root===metadataRoot && <MetadataCenter key={metadataRoot} root={metadataRoot} files={collection.files} cacheWarning={collection.warnings.find(warning=>warning.startsWith("Cache de metadados:"))} onClose={()=>setMetadataRoot("")} onChanged={async()=>{if(requestedRoot.current===metadataRoot){await refresh(metadataRoot);setSelection(null);}}}/> }
+      {diagnosticsOpen && <StructuralDiagnostics root={collection?.root??""} onClose={()=>setDiagnosticsOpen(false)}/>}
       {structuralRoot && collection?.root===structuralRoot && <StructuralPlanner key={structuralRoot} root={structuralRoot} folders={collection.folders} initialFolder={selectedFolder} onClose={()=>setStructuralRoot("")}/>}
       {smartRoot && collection?.root===smartRoot && <SmartOrganization key={smartRoot} root={smartRoot} folders={collection.folders} onClose={()=>setSmartRoot("")} onChanged={async()=>{await refresh(smartRoot);setSelection(null);setBulkSelected(new Set());}}/>}
       <MotionPresence>{modal && <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setModal(null); }}><section className={"modal glass-panel" + (modal === "organize" ? " organize-modal" : "")} role="dialog" aria-modal="true"><div className="modal-header"><div><span className="eyebrow">ACERVO</span><h2>{modal === "root" ? "Selecionar biblioteca" : modal === "prompt" ? "Gerador de listas" : modal === "folder" ? "Nova pasta" : modal === "move" ? "Mover livros" : modal === "organize" ? "Organizar biblioteca por JSON" : "Importar lista JSON"}</h2></div><button className="icon-button" onClick={() => setModal(null)} aria-label="Fechar"><X size={20}/></button></div>

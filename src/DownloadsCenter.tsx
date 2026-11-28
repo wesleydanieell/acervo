@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Check, CircleAlert, Download, FolderCheck, FolderPlus, Pencil, Pause, RefreshCw, RotateCw, Square, Trash2, X } from "lucide-react";
 import "./downloads.css";
+import {StructuralDiagnostics} from "./StructuralDiagnostics";
 import { planDownloadDestination, validDownloadPath, downloadGroup, canImportDownload, type CatalogTarget, type DownloadEdition, type DownloadFilter } from "./download-workspace";
 import { isServiceCatalogPath } from "./prompt-folder-selection";
 
@@ -22,6 +23,7 @@ const statuses: Record<string, string> = {
 export function DownloadsCenter({ root, folders, onSaved }: {
   root: string; folders: string[]; onSaved: () => Promise<void>;
 }) {
+  const [diagnosticsOpen,setDiagnosticsOpen]=useState(false);
   const [items, setItems] = useState<DownloadInfo[]>([]);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -110,11 +112,13 @@ export function DownloadsCenter({ root, folders, onSaved }: {
   };
 
   return <section className="downloads-center">
+    {diagnosticsOpen&&<StructuralDiagnostics root={root} onClose={()=>setDiagnosticsOpen(false)}/>}
     <div className="page-intro"><div>
       <h1>Downloads</h1><p>Acompanhe transferências e decida onde cada livro será salvo na biblioteca.</p></div>
       <div className="download-actions">
         {items.some(item=>item.status==="waiting") && items.filter(item=>["queued","downloading","pausing"].includes(item.status)).length<3 &&
           <button className="button primary" onClick={()=>void invoke("start_waiting_downloads").then(()=>refresh()).catch(failure=>setError(String(failure)))}>Iniciar fila</button>}
+        <button className="button secondary" onClick={()=>setDiagnosticsOpen(true)}><CircleAlert size={17}/> Recuperação</button>
         <button className="button secondary" onClick={() => void refresh()}><RefreshCw size={17}/> Atualizar</button>
       </div>
     </div>

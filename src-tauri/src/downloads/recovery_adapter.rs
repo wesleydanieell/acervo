@@ -155,7 +155,7 @@ pub(crate) enum Evidence {
 /// Planned images cover all potentially relevant non-historical records. The
 /// writer must revalidate them under the same queue mutex before publishing.
 #[allow(dead_code)]
-pub(crate) fn plan(
+pub(super) fn plan(
     root: &Path,
     remap: &PathRemap<'_>,
     manager: &DownloadManager,
@@ -260,7 +260,7 @@ pub(crate) fn inspect(
 /// journal intent. Registry replacement and memory publication are serialized
 /// with all ordinary queue writers. A failure leaves memory untouched.
 #[allow(dead_code)]
-pub(crate) fn replace(
+pub(super) fn replace(
     root: &Path,
     manager: &DownloadManager,
     expected: &[u8],
@@ -352,7 +352,12 @@ mod tests {
             ];
             let path = dir.join("downloads.json");
             write_download_registry(&path, &records).unwrap();
-            let manager = DownloadManager(Arc::new(Mutex::new(records)), Some(path), None);
+            let manager = DownloadManager(
+                Arc::new(Mutex::new(records)),
+                Some(path),
+                None,
+                Default::default(),
+            );
             Self { root, dir, manager }
         }
         fn plan(&self) -> (Vec<u8>, Vec<u8>) {
@@ -427,8 +432,11 @@ mod tests {
             }],
         };
         assert!(prepare(&guard, intent.clone(), &images).is_err());
-        prepare_with_downloads(&guard, intent, &images, Some(&f.manager)).unwrap();
+        let mut lease = super::super::coordination::QueueLease::acquire(&f.manager).unwrap();
+        lease.arm(&guard, &intent.plan_revision).unwrap();
+        prepare_with_downloads(&guard, intent, &images, Some(&lease)).unwrap();
         append(&guard, Event::BeginStep { index: 0 }).unwrap();
+        drop(lease);
         drop(guard);
         let recovery_guard = RecoveryReservation::acquire(&f.root).unwrap();
         let read = || {
@@ -438,9 +446,24 @@ mod tests {
             .unwrap()
         };
         assert_eq!(read()["evidence"], "before");
-        replace(&f.root, &f.manager, &before, &after).unwrap();
+        let lease =
+            super::super::coordination::QueueLease::resume(&f.manager, &recovery_guard).unwrap();
+        lease.replace(&f.root, &before, &after).unwrap();
         assert_eq!(read()["evidence"], "after");
         assert_eq!(read()["stepIndex"], 0);
+        let state = recovery::reconcile_reference(&recovery_guard, &lease).unwrap();
+        assert_eq!(
+            state,
+            crate::library_journal::State::Applying {
+                completed: 1,
+                in_flight: None
+            }
+        );
+        assert_eq!(
+            recovery::reconcile_reference(&recovery_guard, &lease).unwrap(),
+            state
+        );
+        assert_eq!(read()["evidence"], serde_json::Value::Null);
     }
 
     #[test]
@@ -480,6 +503,345 @@ mod tests {
             f.manager.0.lock().unwrap()[0].info.planned_destination,
             "A/Future"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_checkpoints_follow_exact_reference_evidence_in_both_directions() {
+        use super::super::coordination::QueueLease;
+        use crate::library_journal::{
+            Event, Images, Intent, Resource, State, Step, append, prepare_with_downloads, recovery,
+        };
+        use crate::library_mutations::{RecoveryReservation, Reservation};
+        for (rollback, applied) in [(false, false), (false, true), (true, false), (true, true)] {
+            let f = Fixture::new();
+            let path = f.root.join("99 - Catálogo/Acervo_Listas.json");
+            let before = fs::read(&path).unwrap();
+            let after =
+                br#"[{"titulo":"Book","autor":"Author","local_indicado":"New/Future"}]"#.to_vec();
+            let guard = Reservation::acquire(&f.root).unwrap();
+            let mut lease = QueueLease::acquire(&f.manager).unwrap();
+            let mut images = Images::default();
+            let intent = Intent {
+                root: f.root.to_str().unwrap().into(),
+                plan_revision: "a".repeat(64),
+                steps: vec![Step::RewriteReferences {
+                    resource: Resource::Lists,
+                    before: images.insert(Some(before.clone())).unwrap(),
+                    after: images.insert(Some(after.clone())).unwrap(),
+                }],
+            };
+            lease.arm(&guard, &intent.plan_revision).unwrap();
+            prepare_with_downloads(&guard, intent, &images, Some(&lease)).unwrap();
+            append(&guard, Event::BeginStep { index: 0 }).unwrap();
+            if rollback {
+                fs::write(&path, &after).unwrap();
+                append(&guard, Event::StepApplied { index: 0 }).unwrap();
+                append(&guard, Event::BeginRollback).unwrap();
+                append(&guard, Event::BeginCompensation { index: 0 }).unwrap();
+            }
+            drop(lease);
+            drop(guard);
+            let recovery_guard = RecoveryReservation::acquire(&f.root).unwrap();
+            let lease = QueueLease::resume(&f.manager, &recovery_guard).unwrap();
+            let initial = crate::library_journal::inspect(&f.root).unwrap();
+            fs::write(&path, b"external").unwrap();
+            assert!(recovery::reconcile_reference(&recovery_guard, &lease).is_err());
+            assert_eq!(crate::library_journal::inspect(&f.root).unwrap(), initial);
+            let actual = if applied { &after } else { &before };
+            fs::write(&path, actual).unwrap();
+            let state = if rollback {
+                State::RollingBack {
+                    remaining: usize::from(applied),
+                    in_flight: None,
+                }
+            } else {
+                State::Applying {
+                    completed: usize::from(applied),
+                    in_flight: None,
+                }
+            };
+            assert_eq!(
+                recovery::reconcile_reference(&recovery_guard, &lease).unwrap(),
+                state
+            );
+            assert_eq!(
+                recovery::reconcile_reference(&recovery_guard, &lease).unwrap(),
+                state
+            );
+            assert_eq!(fs::read(&path).unwrap(), *actual);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn untouched_preparation_can_be_aborted_even_after_interrupted_abort() {
+        use super::super::{
+            coordination::{Activity, QueueLease},
+            fence,
+        };
+        use crate::library_journal::{
+            Event, Images, Intent, Resource, State, Step, append, prepare_with_downloads, recovery,
+        };
+        use crate::library_mutations::{RecoveryReservation, Reservation};
+        for interrupted in [false, true] {
+            let f = Fixture::new();
+            let (before, after) = f.plan();
+            let guard = Reservation::acquire(&f.root).unwrap();
+            let mut lease = QueueLease::acquire(&f.manager).unwrap();
+            let mut images = Images::default();
+            let intent = Intent {
+                root: f.root.to_str().unwrap().into(),
+                plan_revision: "a".repeat(64),
+                steps: vec![
+                    Step::CreateFolder { path: "New".into() },
+                    Step::RewriteReferences {
+                        resource: Resource::Downloads,
+                        before: images.insert(Some(before.clone())).unwrap(),
+                        after: images.insert(Some(after)).unwrap(),
+                    },
+                ],
+            };
+            lease.arm(&guard, &intent.plan_revision).unwrap();
+            prepare_with_downloads(&guard, intent, &images, Some(&lease)).unwrap();
+            if interrupted {
+                append(&guard, Event::BeginRollback).unwrap();
+            }
+            drop(lease);
+            drop(guard);
+            let recovery_guard = RecoveryReservation::acquire(&f.root).unwrap();
+            let mut lease = QueueLease::resume(&f.manager, &recovery_guard).unwrap();
+            let registry = f.manager.1.as_ref().unwrap();
+            let original = fs::read(registry).unwrap();
+            // External directory at proposed destination is not owned by this operation.
+            fs::create_dir(f.root.join("New")).unwrap();
+            fs::write(f.root.join("New/keep.pdf"), b"untouched").unwrap();
+            assert_eq!(
+                recovery::abort_preparation(&recovery_guard, &lease).unwrap(),
+                State::RolledBack
+            );
+            assert!(Activity::acquire(&f.manager.3).is_err());
+            lease.finish(&f.root).unwrap();
+            assert!(fence::read(registry).unwrap().is_none());
+            assert_eq!(fs::read(registry).unwrap(), original);
+            assert_eq!(fs::read(f.root.join("New/keep.pdf")).unwrap(), b"untouched");
+            drop(lease);
+            assert!(Activity::acquire(&f.manager.3).is_ok());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn abort_rejects_changed_reference_and_any_started_step() {
+        use super::super::coordination::QueueLease;
+        use crate::library_journal::{
+            Event, Images, Intent, Resource, Step, append, prepare_with_downloads, recovery,
+        };
+        use crate::library_mutations::{RecoveryReservation, Reservation};
+        let f = Fixture::new();
+        let path = f.root.join("99 - Catálogo/Acervo_Listas.json");
+        let before = fs::read(&path).unwrap();
+        let guard = Reservation::acquire(&f.root).unwrap();
+        let mut lease = QueueLease::acquire(&f.manager).unwrap();
+        let mut images = Images::default();
+        let intent = Intent {
+            root: f.root.to_str().unwrap().into(),
+            plan_revision: "a".repeat(64),
+            steps: vec![Step::RewriteReferences {
+                resource: Resource::Lists,
+                before: images.insert(Some(before.clone())).unwrap(),
+                after: images.insert(Some(b"[]".to_vec())).unwrap(),
+            }],
+        };
+        lease.arm(&guard, &intent.plan_revision).unwrap();
+        prepare_with_downloads(&guard, intent, &images, Some(&lease)).unwrap();
+        drop(lease);
+        drop(guard);
+        let guard = RecoveryReservation::acquire(&f.root).unwrap();
+        let lease = QueueLease::resume(&f.manager, &guard).unwrap();
+        let state = crate::library_journal::inspect(&f.root).unwrap();
+        fs::write(&path, b"external").unwrap();
+        assert!(recovery::abort_preparation(&guard, &lease).is_err());
+        assert_eq!(crate::library_journal::inspect(&f.root).unwrap(), state);
+        fs::write(&path, &before).unwrap();
+        // Separate fixture proves a BeginStep is never mistaken for untouched preparation.
+        let other = Fixture::new();
+        let (before, after) = other.plan();
+        let other_guard = Reservation::acquire(&other.root).unwrap();
+        let mut other_lease = QueueLease::acquire(&other.manager).unwrap();
+        let mut images = Images::default();
+        let intent = Intent {
+            root: other.root.to_str().unwrap().into(),
+            plan_revision: "a".repeat(64),
+            steps: vec![Step::RewriteReferences {
+                resource: Resource::Downloads,
+                before: images.insert(Some(before)).unwrap(),
+                after: images.insert(Some(after)).unwrap(),
+            }],
+        };
+        other_lease
+            .arm(&other_guard, &intent.plan_revision)
+            .unwrap();
+        prepare_with_downloads(&other_guard, intent, &images, Some(&other_lease)).unwrap();
+        append(&other_guard, Event::BeginStep { index: 0 }).unwrap();
+        drop(other_lease);
+        drop(other_guard);
+        let other_guard = RecoveryReservation::acquire(&other.root).unwrap();
+        let other_lease = QueueLease::resume(&other.manager, &other_guard).unwrap();
+        let initial = crate::library_journal::inspect(&other.root).unwrap();
+        assert!(recovery::abort_preparation(&other_guard, &other_lease).is_err());
+        assert_eq!(
+            crate::library_journal::inspect(&other.root).unwrap(),
+            initial
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fence_rejects_replaced_library_at_same_path() {
+        use super::super::{coordination::QueueLease, fence};
+        use crate::library_mutations::Reservation;
+        let f = Fixture::new();
+        let guard = Reservation::acquire(&f.root).unwrap();
+        let mut lease = QueueLease::acquire(&f.manager).unwrap();
+        lease.arm(&guard, &"a".repeat(64)).unwrap();
+        let registry = f.manager.1.as_ref().unwrap();
+        let marker = fence::read(registry).unwrap().unwrap();
+        assert!(marker.matches(&f.root, &"a".repeat(64)));
+        let old = f.dir.join("old-root");
+        fs::rename(&f.root, &old).unwrap();
+        fs::create_dir(&f.root).unwrap();
+        assert!(!marker.matches(&f.root, &"a".repeat(64)));
+        assert!(lease.require_fence(&f.root, &"a".repeat(64)).is_err());
+        fs::remove_dir(&f.root).unwrap();
+        fs::rename(old, &f.root).unwrap();
+        assert!(lease.require_fence(&f.root, &"a".repeat(64)).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn durable_fence_survives_restore_and_releases_only_matching_terminal_state() {
+        use super::super::{
+            coordination::{Activity, QueueLease},
+            fence,
+        };
+        use crate::library_journal::{
+            Event, Images, Intent, Resource, Step, append, prepare_with_downloads,
+        };
+        use crate::library_mutations::Reservation;
+        let f = Fixture::new();
+        let (before, after) = f.plan();
+        let guard = Reservation::acquire(&f.root).unwrap();
+        let mut images = Images::default();
+        let intent = Intent {
+            root: f.root.to_str().unwrap().into(),
+            plan_revision: "a".repeat(64),
+            steps: vec![Step::RewriteReferences {
+                resource: Resource::Downloads,
+                before: images.insert(Some(before.clone())).unwrap(),
+                after: images.insert(Some(after.clone())).unwrap(),
+            }],
+        };
+        let path = f.manager.1.as_ref().unwrap();
+        let mut lease = QueueLease::acquire(&f.manager).unwrap();
+        assert!(prepare_with_downloads(&guard, intent.clone(), &images, Some(&lease)).is_err());
+        lease.arm(&guard, &intent.plan_revision).unwrap();
+        assert!(lease.finish(&f.root).is_err());
+        assert!(lease.require_fence(&f.root, &"b".repeat(64)).is_err());
+        prepare_with_downloads(&guard, intent, &images, Some(&lease)).unwrap();
+        assert!(lease.replace(&f.root, &before, &after).is_err());
+        append(&guard, Event::BeginStep { index: 0 }).unwrap();
+        assert!(lease.replace(&f.root, &after, &before).is_err());
+        assert!(lease.finish(&f.root).is_err());
+        lease.replace(&f.root, &before, &after).unwrap();
+        append(&guard, Event::StepApplied { index: 0 }).unwrap();
+        append(&guard, Event::Committed).unwrap();
+        drop(lease);
+        drop(guard);
+        assert!(Activity::acquire(&f.manager.3).is_err());
+        let original = fs::read(path).unwrap();
+        let restarted = DownloadManager::restore_registry(Some(path.clone()), |_| {
+            panic!("fenced restore must not inspect staging")
+        });
+        assert_eq!(fs::read(path).unwrap(), original);
+        assert_eq!(capture(&f.root, &restarted).unwrap(), after);
+        assert!(Activity::acquire(&restarted.3).is_err());
+        assert!(QueueLease::acquire(&restarted).is_err());
+        let guard = Reservation::acquire(&f.root).unwrap();
+        let mut terminal = QueueLease::resume_terminal(&restarted, &guard).unwrap();
+        terminal.finish(&f.root).unwrap();
+        assert!(fence::read(path).unwrap().is_none());
+        assert!(Activity::acquire(&restarted.3).is_err());
+        drop(terminal);
+        assert!(Activity::acquire(&restarted.3).is_ok());
+        assert_eq!(fs::read(path).unwrap(), original);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn absent_journal_and_corrupt_fence_remain_blocked_after_restart() {
+        use super::super::{
+            coordination::{Activity, QueueLease},
+            fence,
+        };
+        use crate::library_mutations::Reservation;
+        let f = Fixture::new();
+        let path = f.manager.1.as_ref().unwrap();
+        let original = fs::read(path).unwrap();
+        let guard = Reservation::acquire(&f.root).unwrap();
+        let mut lease = QueueLease::acquire(&f.manager).unwrap();
+        lease.arm(&guard, &"a".repeat(64)).unwrap();
+        drop(lease);
+        let restarted = DownloadManager::restore_registry(Some(path.clone()), |_| {
+            panic!("must preserve registry")
+        });
+        assert!(QueueLease::resume_terminal(&restarted, &guard).is_err());
+        assert!(Activity::acquire(&restarted.3).is_err());
+        drop(guard);
+        fs::rename(&f.root, f.dir.join("unavailable-library")).unwrap();
+        let restarted = DownloadManager::restore_registry(Some(path.clone()), |_| {
+            panic!("must preserve registry")
+        });
+        assert!(Activity::acquire(&restarted.3).is_err());
+        let marker = f.dir.join("downloads-structural-fence.json");
+        fs::write(&marker, b"corrupt").unwrap();
+        assert!(fence::read(path).is_err());
+        let restarted = DownloadManager::restore_registry(Some(path.clone()), |_| {
+            panic!("must preserve corrupt fence")
+        });
+        assert!(Activity::acquire(&restarted.3).is_err());
+        assert_eq!(fs::read(path).unwrap(), original);
+        assert_eq!(fs::read(marker).unwrap(), b"corrupt");
+    }
+
+    #[test]
+    fn exclusive_lease_blocks_ordinary_commands_and_worker_completion() {
+        use super::super::{
+            coordination::{Activity, QueueLease},
+            rename_ready,
+        };
+        let f = Fixture::new();
+        // A worker can still have finalization or auto-import work after status is ready.
+        let activity = Activity::acquire(&f.manager.3).unwrap();
+        assert!(QueueLease::acquire(&f.manager).is_err());
+        drop(activity);
+        f.manager
+            .change("ready-1", |r| r.info.status = "waiting".into());
+        assert!(QueueLease::acquire(&f.manager).is_err());
+        f.manager
+            .change("ready-1", |r| r.info.status = "ready".into());
+        let lease = QueueLease::acquire(&f.manager).unwrap();
+        let original = fs::read(f.manager.1.as_ref().unwrap()).unwrap();
+        assert!(rename_ready(&f.manager, "ready-1", "Other").is_err());
+        assert!(
+            lease
+                .plan(&f.root, &PathRemap::new(vec![("A", "New")]), &[])
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(fs::read(f.manager.1.as_ref().unwrap()).unwrap(), original);
+        drop(lease);
+        rename_ready(&f.manager, "ready-1", "Other").unwrap();
     }
 
     #[test]

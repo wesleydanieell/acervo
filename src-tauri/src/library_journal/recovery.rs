@@ -154,6 +154,148 @@ pub(crate) fn inspect_with_downloads(
     })
 }
 
+/// Reconcile only an interrupted reference write whose exact, durable state
+/// can be proved. Never changes the resource itself or marks the operation
+/// terminal. Physical steps and SQLite remain diagnostic-only here.
+#[allow(dead_code)]
+pub(crate) fn reconcile_reference(
+    reservation: &RecoveryReservation,
+    lease: &crate::downloads::coordination::QueueLease,
+) -> Result<State, String> {
+    let root = reservation.root();
+    let journal = load(root)?.ok_or("Journal ausente.")?;
+    lease.require_fence(root, &journal.intent.plan_revision)?;
+    let (index, rollback) = match &journal.state {
+        State::Applying { in_flight, .. } => (*in_flight, false),
+        State::RollingBack { in_flight, .. } => (*in_flight, true),
+        _ => return Err("Journal não está pendente.".into()),
+    };
+    let Some(index) = index else {
+        return Ok(journal.state);
+    };
+    let Step::RewriteReferences {
+        resource,
+        before,
+        after,
+    } = &journal.intent.steps[index]
+    else {
+        return Err("Etapa física exige evidência adicional.".into());
+    };
+    let dir = super::directory(root)?.ok_or("Journal ausente.")?;
+    let original = images::read_image(&dir, before)?
+        .ok_or("Imagem ausente não suportada para recuperação.")?;
+    let proposed =
+        images::read_image(&dir, after)?.ok_or("Imagem ausente não suportada para recuperação.")?;
+    if original == proposed {
+        return Err("Imagens de referência indistinguíveis.".into());
+    }
+    let actual = match resource {
+        Resource::Downloads => lease.durable_capture(root, &journal.intent.plan_revision)?,
+        Resource::Lists | Resource::ManualMetadata | Resource::Editions | Resource::Rules => {
+            let service =
+                crate::library_editions::service(root)?.ok_or("Pasta de serviço ausente.")?;
+            let path = service.join(images::json_name(*resource)?);
+            crate::library_editions::open_regular(&path)?
+                .sync_all()
+                .map_err(|e| e.to_string())?;
+            super::sync_directory(&service)?;
+            images::capture_resource(root, *resource)?.ok_or("Recurso ausente.")?
+        }
+        Resource::LegacyCatalog => {
+            return Err("Checkpoint SQLite exige validação adicional de durabilidade.".into());
+        }
+    };
+    let applied = if actual == original {
+        false
+    } else if actual == proposed {
+        true
+    } else {
+        return Err("Referência diverge das imagens do journal.".into());
+    };
+    let event = match (rollback, applied) {
+        (false, false) => super::Event::StepNotApplied { index },
+        (false, true) => super::Event::StepApplied { index },
+        (true, false) => super::Event::StepCompensated { index },
+        (true, true) => super::Event::CompensationNotApplied { index },
+    };
+    // Re-read the chain before committing the derived checkpoint.
+    let latest = load(root)?.ok_or("Journal ausente.")?;
+    if latest.checksum != journal.checksum {
+        return Err("Journal mudou durante recuperação.".into());
+    }
+    super::append_loaded(root, latest, event)
+}
+
+/// Abort only a verified preparation whose journal proves that no step ever
+/// began. A missing or incomplete journal is NOT evidence of non-execution.
+/// The fence stays armed until finish verifies the terminal queue state.
+#[allow(dead_code)]
+pub(crate) fn abort_preparation(
+    reservation: &RecoveryReservation,
+    lease: &crate::downloads::coordination::QueueLease,
+) -> Result<State, String> {
+    let root = reservation.root();
+    let journal = load(root)?.ok_or("Journal ausente.")?;
+    lease.require_fence(root, &journal.intent.plan_revision)?;
+    let pristine = journal.next == 1
+        && matches!(
+            journal.state,
+            State::Applying {
+                completed: 0,
+                in_flight: None
+            }
+        );
+    let abort_started = journal.next == 2
+        && matches!(
+            journal.state,
+            State::RollingBack {
+                remaining: 0,
+                in_flight: None
+            }
+        );
+    if !pristine && !abort_started {
+        return Err("Preparação não pode ser cancelada: etapas já iniciadas.".into());
+    }
+    // A preparation may contain directories not yet created by earlier steps.
+    // Prove reference baselines, but never delete or relocate physical entries.
+    for step in &journal.intent.steps {
+        if let Step::RewriteReferences {
+            resource, before, ..
+        } = step
+        {
+            let actual = match resource {
+                Resource::Downloads => {
+                    Some(lease.durable_capture(root, &journal.intent.plan_revision)?)
+                }
+                _ => images::capture_resource(root, *resource)?,
+            };
+            if Image::of(actual.as_deref())? != *before {
+                return Err("Referência mudou desde a preparação.".into());
+            }
+        }
+    }
+    let current = load(root)?.ok_or("Journal ausente.")?;
+    if current.checksum != journal.checksum {
+        return Err("Journal mudou durante cancelamento.".into());
+    }
+    if pristine {
+        super::append_loaded(root, current, super::Event::BeginRollback)?;
+    }
+    let current = load(root)?.ok_or("Journal ausente.")?;
+    if current.next != 2
+        || !matches!(
+            current.state,
+            State::RollingBack {
+                remaining: 0,
+                in_flight: None
+            }
+        )
+    {
+        return Err("Checkpoint de cancelamento divergente.".into());
+    }
+    super::append_loaded(root, current, super::Event::RolledBack)
+}
+
 /// Diagnostics only. No checkpoint, mutation or compensation is authorized.
 #[tauri::command]
 pub async fn inspect_library_recovery(

@@ -59,7 +59,23 @@ impl FolderIdentity {
                 return Err("Origem física inválida ou simbólica.".into());
             }
         }
-        let meta = fs::symlink_metadata(&current).map_err(|e| e.to_string())?;
+        Self::capture_directory(&current)
+    }
+
+    pub(crate) fn capture_root(root: &Path) -> Result<Self, String> {
+        crate::library_editions::canonical_root(root)?;
+        let identity = Self::capture_directory(root)?;
+        if identity.created_ns.is_none() {
+            return Err("Identidade física da raiz sem data de criação verificável.".into());
+        }
+        Ok(identity)
+    }
+
+    fn capture_directory(path: &Path) -> Result<Self, String> {
+        let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+        if !meta.file_type().is_dir() {
+            return Err("Identidade exige diretório real.".into());
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -411,6 +427,122 @@ fn load(root: &Path) -> Result<Option<Loaded>, String> {
     Ok(Some(loaded))
 }
 
+/// Diagnostic read only; does not prove permission to execute or abort.
+pub(crate) fn diagnostic_status(root: &Path) -> Result<Option<(String, State, bool)>, String> {
+    Ok(load(root)?.map(|value| {
+        let untouched = (value.next == 1
+            && matches!(
+                value.state,
+                State::Applying {
+                    completed: 0,
+                    in_flight: None
+                }
+            ))
+            || (value.next == 2
+                && matches!(
+                    value.state,
+                    State::RollingBack {
+                        remaining: 0,
+                        in_flight: None
+                    }
+                ));
+        (value.intent.plan_revision, value.state, untouched)
+    }))
+}
+
+pub(crate) fn preparation_incomplete(root: &Path) -> Result<bool, String> {
+    let Some(dir) = directory(root)? else {
+        return Ok(false);
+    };
+    // An absent initial checkpoint with a later checkpoint is a damaged
+    // chain, not merely an incomplete preparation.
+    for (i, entry) in fs::read_dir(dir).map_err(|e| e.to_string())?.enumerate() {
+        if i >= MAX_RECORDS * 2 {
+            return Ok(false);
+        }
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return Ok(false);
+        };
+        let kind = entry.file_type().map_err(|e| e.to_string())?;
+        if !(name == images::DIRECTORY && kind.is_dir()
+            || name.starts_with(".pending-") && name.ends_with(".tmp") && kind.is_file())
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+pub(crate) fn operation_status(root: &Path) -> Result<Option<(String, State)>, String> {
+    Ok(load(root)?.map(|value| (value.intent.plan_revision, value.state)))
+}
+
+/// Enforce the exact journal images and direction for an in-flight queue step.
+pub(crate) fn authorize_download_rewrite(
+    root: &Path,
+    expected: &[u8],
+    desired: &[u8],
+) -> Result<(), String> {
+    let current = load(root)?.ok_or("Journal ausente.")?;
+    let (index, rollback) = match current.state {
+        State::Applying {
+            in_flight: Some(index),
+            ..
+        } => (index, false),
+        State::RollingBack {
+            in_flight: Some(index),
+            ..
+        } => (index, true),
+        _ => return Err("Nenhuma etapa de fila iniciada.".into()),
+    };
+    let Step::RewriteReferences {
+        resource: Resource::Downloads,
+        before,
+        after,
+    } = &current.intent.steps[index]
+    else {
+        return Err("Etapa atual não pertence à fila.".into());
+    };
+    let (from, to) = if rollback {
+        (after, before)
+    } else {
+        (before, after)
+    };
+    if &Image::of(Some(expected))? != from || &Image::of(Some(desired))? != to {
+        return Err("Imagens não correspondem à etapa de fila.".into());
+    }
+    Ok(())
+}
+
+/// Verify terminal queue evidence and persist journal directory before releasing
+/// the global fence. This is not a validation of all physical executor steps.
+pub(crate) fn confirm_terminal_queue(
+    root: &Path,
+    revision: &str,
+    actual: &[u8],
+) -> Result<(), String> {
+    let current = load(root)?.ok_or("Journal ausente.")?;
+    if current.intent.plan_revision != revision || current.state.pending() {
+        return Err("Journal terminal incompatível.".into());
+    }
+    let committed = matches!(current.state, State::Committed);
+    for step in &current.intent.steps {
+        if let Step::RewriteReferences {
+            resource: Resource::Downloads,
+            before,
+            after,
+        } = step
+        {
+            if &Image::of(Some(actual))? != if committed { after } else { before } {
+                return Err("Fila diverge do estado terminal do journal.".into());
+            }
+        }
+    }
+    sync_directory(&directory(root)?.ok_or("Journal ausente.")?)
+}
+
 pub(crate) fn inspect(root: &Path) -> Result<Option<State>, String> {
     Ok(load(root)?.map(|value| value.state))
 }
@@ -427,7 +559,7 @@ pub async fn inspect_library_journal(root: String) -> Result<Option<State>, Stri
 
 // Writer is deliberately internal and not connected to IPC or physical operations.
 #[allow(dead_code)]
-fn sync_directory(path: &Path) -> Result<(), String> {
+pub(crate) fn sync_directory(path: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
         File::open(path)
@@ -450,7 +582,7 @@ fn write_record(dir: &Path, record: &Record) -> Result<(), String> {
     publish(dir, &filename(record.sequence), &bytes)
 }
 
-fn publish(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn publish(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
     let target = dir.join(name);
     let (temp, mut file) = loop {
         let temp = dir.join(format!(
@@ -498,10 +630,13 @@ pub(crate) fn prepare_with_downloads(
     reservation: &crate::library_mutations::Reservation,
     intent: Intent,
     snapshots: &Images,
-    manager: Option<&crate::downloads::DownloadManager>,
+    lease: Option<&crate::downloads::coordination::QueueLease>,
 ) -> Result<(), String> {
     let root = reservation.root();
     intent.validate(root)?;
+    if let Some(lease) = lease {
+        lease.require_fence(root, &intent.plan_revision)?;
+    }
     images::validate_inputs(&intent.steps, snapshots)?;
     for step in &intent.steps {
         match step {
@@ -531,8 +666,9 @@ pub(crate) fn prepare_with_downloads(
                 before,
                 after,
             } => {
-                let manager =
-                    manager.ok_or("Snapshot da fila exige acesso ao registro de downloads.")?;
+                let manager = lease
+                    .ok_or("Snapshot da fila exige reserva exclusiva de downloads.")?
+                    .manager();
                 let original = snapshots.get(before)?;
                 let proposed = snapshots.get(after)?;
                 if crate::downloads::recovery_adapter::inspect(root, manager, original, proposed)?
@@ -571,6 +707,10 @@ pub(crate) fn append(
 ) -> Result<State, String> {
     let root = reservation.root();
     let current = load(root)?.ok_or("Journal ausente.")?;
+    append_loaded(root, current, event)
+}
+
+fn append_loaded(root: &Path, current: Loaded, event: Event) -> Result<State, String> {
     let next = current.state.advance(&event, current.intent.steps.len())?;
     if current.next >= MAX_RECORDS {
         return Err("Journal excede limite.".into());
