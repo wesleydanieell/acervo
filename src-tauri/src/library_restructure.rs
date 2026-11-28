@@ -272,6 +272,7 @@ pub async fn preview_library_restructure(
     tauri::async_runtime::spawn_blocking(move || {
         let reservation = crate::library_mutations::Reservation::acquire(Path::new(&root))?;
         let root = reservation.root();
+        let rules = crate::organization_rules_store::effective(root, rules)?;
         let mut preview = plan(root, operations)?;
         snapshot::verify_revision(
             &preview.filesystem_revision,

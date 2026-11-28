@@ -2,7 +2,8 @@ import {useEffect,useMemo,useRef,useState,type ReactNode} from "react";
 import {invoke} from "@tauri-apps/api/core";
 import {ArrowRight,Folder,FolderPlus,FolderTree,RefreshCw,Search,Trash2,X} from "lucide-react";
 import {draftOperation,draftParents,folderParent,impactCounts,projectFolders,structuralPath,type StructuralOperation,type StructuralPreview,type PathChange} from "./structural-plan";
-import {parseRules,ruleStorageKey,type OrganizationRules} from "./organization-rules";
+import {loadRules} from "./organization-rules-storage";
+import type {OrganizationRules} from "./organization-rules";
 import "./structural-planner.css";
 
 const reasons:Record<string,string>={
@@ -69,7 +70,7 @@ export function StructuralPlanner({root,folders,initialFolder,onClose}:{root:str
     const previous=preview;
     setPreview(null);
     let rules:OrganizationRules|null=null;
-    try{rules=parseRules(localStorage.getItem(ruleStorageKey(root)));setRuleError("");}
+    try{rules=(await loadRules(root)).rules;setRuleError("");}
     catch(failure){setRuleError("Regras não analisadas: "+String(failure));}
     try{
       const result=await invoke<StructuralPreview>("preview_library_restructure",{root,operations,rules,expectedFilesystemRevision:revalidate?previous?.filesystemRevision??null:null,expectedPlanRevision:revalidate?previous?.planRevision??null:null});

@@ -24,6 +24,9 @@ fn validate(resource: Resource, bytes: &[u8]) -> Result<(), String> {
         Resource::Editions => {
             crate::library_editions::decode_index(bytes)?;
         }
+        Resource::Rules => {
+            crate::organization_rules_store::decode(bytes)?;
+        }
         _ => return Err("Recurso JSON não suportado.".into()),
     }
     Ok(())
@@ -138,6 +141,12 @@ fn proposed(
             let bytes = serde_json::to_vec(&index).map_err(|e| e.to_string())?;
             validate(resource, &bytes)?;
             Ok(Some(bytes))
+        }
+        Resource::Rules => {
+            let envelope = crate::organization_rules_store::decode(bytes)?;
+            crate::smart_organization::remap_rules(&envelope.rules, remap)?
+                .map(crate::organization_rules_store::encode)
+                .transpose()
         }
         _ => Err("Recurso JSON não suportado.".into()),
     }
@@ -289,6 +298,37 @@ mod tests {
         assert_eq!(e.entries["New/book.pdf"].path, "New/book.pdf");
         assert_eq!(e.entries["New/book.pdf"].fingerprint, fingerprint);
     }
+    #[cfg(unix)]
+    #[test]
+    fn native_rules_roundtrip_preserves_disabled_rules_and_criteria() {
+        let f = Fixture::new();
+        let root = &f.0;
+        let service = root.join("99 - Catálogo");
+        fs::create_dir(&service).unwrap();
+        let path = service.join(crate::organization_rules_store::FILE);
+        let before=br#"{ "version":1, "rules":{"catalog":true,"format":"PDF","destination":"A/Future","custom":[{"name":"Disabled","enabled":false,"format":"EPUB","author":"Author","language":"pt","publisher":"","destination":"A/More"},{"name":"Other","enabled":true,"format":"PDF","author":"","language":"","publisher":"","destination":"AB"}]} }"#;
+        fs::write(&path, before).unwrap();
+        let map = PathRemap::new(vec![("A", "New")]);
+        let after = proposed(Resource::Rules, before, &map).unwrap().unwrap();
+        let v: Value = serde_json::from_slice(&after).unwrap();
+        assert_eq!(v["rules"]["destination"], "New/Future");
+        assert_eq!(v["rules"]["custom"][0]["destination"], "New/More");
+        assert_eq!(v["rules"]["custom"][0]["enabled"], false);
+        assert_eq!(v["rules"]["custom"][0]["author"], "Author");
+        assert_eq!(v["rules"]["custom"][1]["destination"], "AB");
+        let guard = crate::library_mutations::Reservation::acquire(root).unwrap();
+        let mut snapshots = Images::default();
+        assert!(
+            plan(guard.root(), Resource::Rules, &map, &mut snapshots)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+        replace(root, Resource::Rules, before, &after).unwrap();
+        replace(root, Resource::Rules, &after, before).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+
     #[test]
     fn conflicts_and_unaffected_resources_are_not_rewritten() {
         let map = PathRemap::new(vec![("A", "New")]);

@@ -14,3 +14,14 @@ test("invalid and oversized persisted rules are rejected",()=>{
 test("new rule names do not duplicate existing names",()=>{
   assert.equal(newRule([{...newRule([]),name:"REGRA 1"}]).name,"Regra 2");
 });
+
+
+test("native rules take precedence without reading stale legacy storage",async()=>{
+  const {resolveStoredRules,defaultRules,encodeRules}=await import("../src/organization-rules.ts");
+  const rules={...defaultRules(),format:"PDF",destination:"A"};
+  const native={rules,revision:"abc"};
+  assert.deepEqual(resolveStoredRules(native,()=>{throw new Error("legacy unavailable");}),{...native,legacy:false});
+  assert.deepEqual(resolveStoredRules(null,()=>encodeRules(rules)),{rules,revision:null,legacy:true});
+  assert.deepEqual(resolveStoredRules(null,()=>null),{rules:defaultRules(),revision:null,legacy:false});
+  assert.throws(()=>resolveStoredRules(null,()=>"corrupt"));
+});

@@ -91,6 +91,7 @@ fn classify(root: &Path, step: &Step) -> Result<Evidence, String> {
                     | Resource::Lists
                     | Resource::ManualMetadata
                     | Resource::Editions
+                    | Resource::Rules
             ) {
                 return Ok(Unsupported);
             }
