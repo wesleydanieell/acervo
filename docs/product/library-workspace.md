@@ -119,3 +119,5 @@ Regras de organização agora são salvas em arquivo nativo da biblioteca, com r
 A fila possui adaptador interno de snapshots lógicos e substituição condicional dos destinos planejados e vínculos de aquisição, sem copiar URLs ou alterar histórico. O journal consegue inspecionar uma etapa interrompida da fila quando dispõe do DownloadManager. A coordenação integral de transições da fila e do executor continua pendente; nenhuma reorganização estrutural está habilitada.
 
 A prévia estrutural também indica colisões físicas projetadas de futuras aquisições, incluindo arquivos movidos, novas pastas ocupando o nome planejado e ancestrais inválidos. Os bloqueios aparecem na interface; a análise não executa operações nem modifica downloads.
+
+A fila já dispõe de reserva exclusiva em memória para o futuro executor: operações comuns e workers de transferência/auto-import impedem a aquisição enquanto estiverem ativos, sem cancelamento automático. A reserva não sobrevive ao reinício; persistência da cerca de recuperação e execução estrutural continuam pendentes.

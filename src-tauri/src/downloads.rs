@@ -1,5 +1,7 @@
 //! Persistent staged download queue. Nothing enters the library before explicit approval.
+pub(crate) mod coordination;
 pub(crate) mod recovery_adapter;
+use coordination::Activity;
 pub(crate) mod restructure;
 use super::catalog_lists::CatalogTarget;
 use super::extension_network::{safe_url, secure_https_client};
@@ -151,6 +153,7 @@ pub struct DownloadManager(
     Arc<Mutex<Vec<DownloadRecord>>>,
     Option<PathBuf>,
     Option<String>,
+    coordination::SharedGate,
 );
 
 fn read_download_registry(path: &Path) -> Result<Vec<DownloadRecord>, String> {
@@ -340,7 +343,12 @@ impl DownloadManager {
                 .map(|meta| meta.len());
             reconcile_restored(record, staged_size);
         }
-        let manager = Self(Arc::new(Mutex::new(records)), path, error);
+        let manager = Self(
+            Arc::new(Mutex::new(records)),
+            path,
+            error,
+            Default::default(),
+        );
         if manager.2.is_none() {
             let _ = manager.persist();
         }
@@ -765,6 +773,7 @@ fn reserve_waiting(items: &mut [DownloadRecord]) -> Vec<ReservedJob> {
 }
 
 fn schedule_downloads(app: &tauri::AppHandle, manager: &DownloadManager) -> Result<(), String> {
+    let _activity = Activity::acquire(&manager.3)?;
     if let Some(error) = &manager.2 {
         return Err(error.clone());
     }
@@ -783,12 +792,16 @@ fn schedule_downloads(app: &tauri::AppHandle, manager: &DownloadManager) -> Resu
         jobs
     };
     for (id, url, control) in jobs {
-        spawn_download(app.clone(), manager.clone(), id, url, control);
+        let activity = Activity::acquire(&manager.3)?;
+        spawn_download(app.clone(), manager.clone(), id, url, control, activity);
     }
     Ok(())
 }
 
 fn request_schedule(app: &tauri::AppHandle, manager: &DownloadManager) {
+    let Ok(_activity) = Activity::acquire(&manager.3) else {
+        return;
+    };
     if let Err(error) = schedule_downloads(app, manager) {
         if let Ok(mut items) = manager.0.lock() {
             for item in items
@@ -816,8 +829,10 @@ fn spawn_download(
     id: String,
     url: String,
     control: Arc<AtomicU8>,
+    activity: Activity,
 ) {
     tauri::async_runtime::spawn(async move {
+        let _activity = activity;
         let outcome = fetch_to_stage(&app, &manager, &id, &url, &control).await;
         // Finalize under the same queue lock used by cancel_download. A retry cannot
         // observe "cancelled" until the previous worker has removed its staged file.
@@ -960,6 +975,7 @@ pub fn queue_download(
     naming_preset: Option<super::download_naming::NamingPreset>,
     expected_filename: Option<String>,
 ) -> Result<Vec<DownloadInfo>, String> {
+    let _activity = Activity::acquire(&manager.3)?;
     let source = super::sources::list_sources(app.clone())?
         .into_iter()
         .find(|source| source.enabled && source.manifest.id == source_id)
@@ -1097,6 +1113,7 @@ pub fn pause_download(
     manager: tauri::State<'_, DownloadManager>,
     id: String,
 ) -> Result<Vec<DownloadInfo>, String> {
+    let _activity = Activity::acquire(&manager.3)?;
     let manager = manager.inner().clone();
     {
         let mut items = manager.0.lock().map_err(|_| "Fila indisponível.")?;
@@ -1138,6 +1155,7 @@ pub fn cancel_download(
     manager: tauri::State<'_, DownloadManager>,
     id: String,
 ) -> Result<Vec<DownloadInfo>, String> {
+    let _activity = Activity::acquire(&manager.3)?;
     let manager = manager.inner().clone();
     {
         let mut items = manager.0.lock().map_err(|_| "Fila indisponível.")?;
@@ -1177,6 +1195,7 @@ pub fn retry_download(
     manager: tauri::State<'_, DownloadManager>,
     id: String,
 ) -> Result<Vec<DownloadInfo>, String> {
+    let _activity = Activity::acquire(&manager.3)?;
     let manager = manager.inner().clone();
     {
         let mut items = manager.0.lock().map_err(|_| "Fila indisponível.")?;
@@ -1238,6 +1257,7 @@ pub fn dismiss_download(
     manager: tauri::State<'_, DownloadManager>,
     id: String,
 ) -> Result<Vec<DownloadInfo>, String> {
+    let _activity = Activity::acquire(&manager.3)?;
     let manager = manager.inner().clone();
     {
         let mut items = manager.0.lock().map_err(|_| "Fila indisponível.")?;
@@ -1410,6 +1430,7 @@ pub fn rename_ready_download(
 }
 
 fn rename_ready(manager: &DownloadManager, id: &str, suffix: &str) -> Result<(), String> {
+    let _activity = Activity::acquire(&manager.3)?;
     if let Some(error) = &manager.2 {
         return Err(error.clone());
     }
@@ -1576,6 +1597,7 @@ fn save_download_to_library(
     create_missing: bool,
     link_catalog: bool,
 ) -> Result<String, String> {
+    let _activity = Activity::acquire(&manager.3)?;
     let reservation = crate::library_mutations::Reservation::acquire(Path::new(&root))?;
     let root = reservation
         .root()
@@ -1745,6 +1767,7 @@ pub async fn recover_download_import(
 ) -> Result<Vec<DownloadInfo>, String> {
     let manager = manager.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let _activity = Activity::acquire(&manager.3)?;
         let reservation = crate::library_mutations::Reservation::acquire(Path::new(&root))?;
         let root = reservation
             .root()
@@ -1966,6 +1989,7 @@ mod tests {
             Arc::new(Mutex::new(vec![restored.clone()])),
             Some(bad_parent.join("downloads.json")),
             None,
+            Default::default(),
         );
         assert!(
             update_import_record(&manager, "job-1", |item| {
@@ -2526,7 +2550,12 @@ mod tests {
         let restored = read_download_registry(&path).unwrap();
         assert_eq!(restored[0].info.edition, loaded[0].info.edition);
         assert_eq!(restored[0].info.filename, loaded[0].info.filename);
-        let manager = DownloadManager(Arc::new(Mutex::new(restored)), Some(path.clone()), None);
+        let manager = DownloadManager(
+            Arc::new(Mutex::new(restored)),
+            Some(path.clone()),
+            None,
+            Default::default(),
+        );
         assert!(rename_ready(&manager, "job-1", "Outra").is_err());
         manager.change("job-1", |item| item.info.status = "ready".into());
         rename_ready(&manager, "job-1", "Outra").unwrap();
@@ -2545,6 +2574,7 @@ mod tests {
             manager.0.clone(),
             Some(invalid_registry.join("downloads.json")),
             None,
+            manager.3.clone(),
         );
         assert!(rename_ready(&broken, "job-1", "Not persisted").is_err());
         assert_eq!(

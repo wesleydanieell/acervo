@@ -155,7 +155,7 @@ pub(crate) enum Evidence {
 /// Planned images cover all potentially relevant non-historical records. The
 /// writer must revalidate them under the same queue mutex before publishing.
 #[allow(dead_code)]
-pub(crate) fn plan(
+pub(super) fn plan(
     root: &Path,
     remap: &PathRemap<'_>,
     manager: &DownloadManager,
@@ -260,7 +260,7 @@ pub(crate) fn inspect(
 /// journal intent. Registry replacement and memory publication are serialized
 /// with all ordinary queue writers. A failure leaves memory untouched.
 #[allow(dead_code)]
-pub(crate) fn replace(
+pub(super) fn replace(
     root: &Path,
     manager: &DownloadManager,
     expected: &[u8],
@@ -352,7 +352,12 @@ mod tests {
             ];
             let path = dir.join("downloads.json");
             write_download_registry(&path, &records).unwrap();
-            let manager = DownloadManager(Arc::new(Mutex::new(records)), Some(path), None);
+            let manager = DownloadManager(
+                Arc::new(Mutex::new(records)),
+                Some(path),
+                None,
+                Default::default(),
+            );
             Self { root, dir, manager }
         }
         fn plan(&self) -> (Vec<u8>, Vec<u8>) {
@@ -427,8 +432,10 @@ mod tests {
             }],
         };
         assert!(prepare(&guard, intent.clone(), &images).is_err());
-        prepare_with_downloads(&guard, intent, &images, Some(&f.manager)).unwrap();
+        let lease = super::super::coordination::QueueLease::acquire(&f.manager).unwrap();
+        prepare_with_downloads(&guard, intent, &images, Some(&lease)).unwrap();
         append(&guard, Event::BeginStep { index: 0 }).unwrap();
+        drop(lease);
         drop(guard);
         let recovery_guard = RecoveryReservation::acquire(&f.root).unwrap();
         let read = || {
@@ -438,7 +445,8 @@ mod tests {
             .unwrap()
         };
         assert_eq!(read()["evidence"], "before");
-        replace(&f.root, &f.manager, &before, &after).unwrap();
+        let lease = super::super::coordination::QueueLease::acquire(&f.manager).unwrap();
+        lease.replace(&f.root, &before, &after).unwrap();
         assert_eq!(read()["evidence"], "after");
         assert_eq!(read()["stepIndex"], 0);
     }
@@ -480,6 +488,36 @@ mod tests {
             f.manager.0.lock().unwrap()[0].info.planned_destination,
             "A/Future"
         );
+    }
+
+    #[test]
+    fn exclusive_lease_blocks_ordinary_commands_and_worker_completion() {
+        use super::super::{
+            coordination::{Activity, QueueLease},
+            rename_ready,
+        };
+        let f = Fixture::new();
+        // A worker can still have finalization or auto-import work after status is ready.
+        let activity = Activity::acquire(&f.manager.3).unwrap();
+        assert!(QueueLease::acquire(&f.manager).is_err());
+        drop(activity);
+        f.manager
+            .change("ready-1", |r| r.info.status = "waiting".into());
+        assert!(QueueLease::acquire(&f.manager).is_err());
+        f.manager
+            .change("ready-1", |r| r.info.status = "ready".into());
+        let lease = QueueLease::acquire(&f.manager).unwrap();
+        let original = fs::read(f.manager.1.as_ref().unwrap()).unwrap();
+        assert!(rename_ready(&f.manager, "ready-1", "Other").is_err());
+        assert!(
+            lease
+                .plan(&f.root, &PathRemap::new(vec![("A", "New")]), &[])
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(fs::read(f.manager.1.as_ref().unwrap()).unwrap(), original);
+        drop(lease);
+        rename_ready(&f.manager, "ready-1", "Other").unwrap();
     }
 
     #[test]

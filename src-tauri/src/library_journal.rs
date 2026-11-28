@@ -498,7 +498,7 @@ pub(crate) fn prepare_with_downloads(
     reservation: &crate::library_mutations::Reservation,
     intent: Intent,
     snapshots: &Images,
-    manager: Option<&crate::downloads::DownloadManager>,
+    lease: Option<&crate::downloads::coordination::QueueLease>,
 ) -> Result<(), String> {
     let root = reservation.root();
     intent.validate(root)?;
@@ -531,8 +531,9 @@ pub(crate) fn prepare_with_downloads(
                 before,
                 after,
             } => {
-                let manager =
-                    manager.ok_or("Snapshot da fila exige acesso ao registro de downloads.")?;
+                let manager = lease
+                    .ok_or("Snapshot da fila exige reserva exclusiva de downloads.")?
+                    .manager();
                 let original = snapshots.get(before)?;
                 let proposed = snapshots.get(after)?;
                 if crate::downloads::recovery_adapter::inspect(root, manager, original, proposed)?
