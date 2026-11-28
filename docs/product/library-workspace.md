@@ -115,3 +115,7 @@ A inspeção de recuperação já possui reserva exclusiva interna e diagnóstic
 Os três recursos JSON locais agora possuem adaptador interno de planejamento e substituição condicional de arquivos existentes, preservando dados de referência e permitindo roundtrip dos bytes originais. O executor ainda precisa integrar os adaptadores ao journal; não há reorganização estrutural habilitada.
 
 Regras de organização agora são salvas em arquivo nativo da biblioteca, com revisão esperada e migração explícita pelo botão Salvar regras. A configuração antiga permanece preservada. A prévia é somente leitura e usa o arquivo nativo quando presente; regras corrompidas não são substituídas silenciosamente.
+
+A fila possui adaptador interno de snapshots lógicos e substituição condicional dos destinos planejados e vínculos de aquisição, sem copiar URLs ou alterar histórico. O journal consegue inspecionar uma etapa interrompida da fila quando dispõe do DownloadManager. A coordenação integral de transições da fila e do executor continua pendente; nenhuma reorganização estrutural está habilitada.
+
+A prévia estrutural também indica colisões físicas projetadas de futuras aquisições, incluindo arquivos movidos, novas pastas ocupando o nome planejado e ancestrais inválidos. Os bloqueios aparecem na interface; a análise não executa operações nem modifica downloads.

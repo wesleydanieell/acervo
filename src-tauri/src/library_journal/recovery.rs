@@ -108,7 +108,15 @@ fn classify(root: &Path, step: &Step) -> Result<Evidence, String> {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn inspect(reservation: &RecoveryReservation) -> Result<RecoveryInspection, String> {
+    inspect_with_downloads(reservation, None)
+}
+
+pub(crate) fn inspect_with_downloads(
+    reservation: &RecoveryReservation,
+    manager: Option<&crate::downloads::DownloadManager>,
+) -> Result<RecoveryInspection, String> {
     let root = reservation.root();
     let journal = load(root)?.ok_or("Journal ausente.")?;
     let step_index = match &journal.state {
@@ -116,7 +124,28 @@ pub(crate) fn inspect(reservation: &RecoveryReservation) -> Result<RecoveryInspe
         _ => return Err("Journal não está pendente.".into()),
     };
     let evidence = step_index
-        .map(|i| classify(root, &journal.intent.steps[i]))
+        .map(|i| {
+            if let Step::RewriteReferences {
+                resource: Resource::Downloads,
+                before,
+                after,
+            } = &journal.intent.steps[i]
+            {
+                if let Some(manager) = manager {
+                    let actual = Image::of(Some(&crate::downloads::recovery_adapter::capture(
+                        root, manager,
+                    )?))?;
+                    return Ok(if &actual == before {
+                        Evidence::Before
+                    } else if &actual == after {
+                        Evidence::After
+                    } else {
+                        Evidence::Conflict
+                    });
+                }
+            }
+            classify(root, &journal.intent.steps[i])
+        })
         .transpose()?;
     Ok(RecoveryInspection {
         state: journal.state,
@@ -127,10 +156,14 @@ pub(crate) fn inspect(reservation: &RecoveryReservation) -> Result<RecoveryInspe
 
 /// Diagnostics only. No checkpoint, mutation or compensation is authorized.
 #[tauri::command]
-pub async fn inspect_library_recovery(root: String) -> Result<RecoveryInspection, String> {
+pub async fn inspect_library_recovery(
+    root: String,
+    manager: tauri::State<'_, crate::downloads::DownloadManager>,
+) -> Result<RecoveryInspection, String> {
+    let manager = manager.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let reservation = RecoveryReservation::acquire(Path::new(&root))?;
-        inspect(&reservation)
+        inspect_with_downloads(&reservation, Some(&manager))
     })
     .await
     .map_err(|e| e.to_string())?

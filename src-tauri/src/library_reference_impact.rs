@@ -104,6 +104,11 @@ impl<'a> PathRemap<'a> {
         Self { moves }
     }
 
+    /// Inverse lookup for non-overlapping moves accepted by the structural planner.
+    pub(crate) fn inverse(&self) -> Self {
+        Self::new(self.moves.iter().map(|&(from, to)| (to, from)).collect())
+    }
+
     pub(crate) fn map(&self, path: &str) -> Result<Option<PathChange>, String> {
         if path.is_empty() || path == "." {
             return Ok(None);

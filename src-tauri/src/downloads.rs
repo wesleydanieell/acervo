@@ -1,4 +1,5 @@
 //! Persistent staged download queue. Nothing enters the library before explicit approval.
+pub(crate) mod recovery_adapter;
 pub(crate) mod restructure;
 use super::catalog_lists::CatalogTarget;
 use super::extension_network::{safe_url, secure_https_client};
@@ -153,18 +154,17 @@ pub struct DownloadManager(
 );
 
 fn read_download_registry(path: &Path) -> Result<Vec<DownloadRecord>, String> {
-    if !path.exists() {
-        return Ok(Vec::new());
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Ok(m) if m.file_type().is_file() && m.len() <= 1024 * 1024 => {}
+        _ => return Err("Registro de downloads inválido ou excessivamente grande.".into()),
     }
-    if path
-        .symlink_metadata()
-        .map_err(|error| error.to_string())?
-        .file_type()
-        .is_symlink()
-    {
-        return Err("O registro de downloads não pode ser um link simbólico.".into());
-    }
-    let data = fs::read(path).map_err(|error| format!("Falha ao ler downloads: {error}"))?;
+    use std::io::Read;
+    let mut data = Vec::new();
+    crate::library_editions::open_regular(path)?
+        .take(1024 * 1024 + 1)
+        .read_to_end(&mut data)
+        .map_err(|e| e.to_string())?;
     if data.len() > 1024 * 1024 {
         return Err("Registro de downloads excessivamente grande.".into());
     }

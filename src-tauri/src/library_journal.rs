@@ -490,6 +490,16 @@ pub(crate) fn prepare(
     intent: Intent,
     snapshots: &Images,
 ) -> Result<(), String> {
+    prepare_with_downloads(reservation, intent, snapshots, None)
+}
+
+#[allow(dead_code)]
+pub(crate) fn prepare_with_downloads(
+    reservation: &crate::library_mutations::Reservation,
+    intent: Intent,
+    snapshots: &Images,
+    manager: Option<&crate::downloads::DownloadManager>,
+) -> Result<(), String> {
     let root = reservation.root();
     intent.validate(root)?;
     images::validate_inputs(&intent.steps, snapshots)?;
@@ -514,6 +524,21 @@ pub(crate) fn prepare(
                 let actual = images::capture_resource(root, *resource)?;
                 if Image::of(actual.as_deref())? != *before {
                     return Err("Recurso mudou antes do journal.".into());
+                }
+            }
+            Step::RewriteReferences {
+                resource: Resource::Downloads,
+                before,
+                after,
+            } => {
+                let manager =
+                    manager.ok_or("Snapshot da fila exige acesso ao registro de downloads.")?;
+                let original = snapshots.get(before)?;
+                let proposed = snapshots.get(after)?;
+                if crate::downloads::recovery_adapter::inspect(root, manager, original, proposed)?
+                    != crate::downloads::recovery_adapter::Evidence::Before
+                {
+                    return Err("Fila mudou antes do journal.".into());
                 }
             }
             _ => {}
