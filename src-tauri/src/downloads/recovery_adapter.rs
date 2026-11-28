@@ -575,6 +575,151 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn untouched_preparation_can_be_aborted_even_after_interrupted_abort() {
+        use super::super::{
+            coordination::{Activity, QueueLease},
+            fence,
+        };
+        use crate::library_journal::{
+            Event, Images, Intent, Resource, State, Step, append, prepare_with_downloads, recovery,
+        };
+        use crate::library_mutations::{RecoveryReservation, Reservation};
+        for interrupted in [false, true] {
+            let f = Fixture::new();
+            let (before, after) = f.plan();
+            let guard = Reservation::acquire(&f.root).unwrap();
+            let mut lease = QueueLease::acquire(&f.manager).unwrap();
+            let mut images = Images::default();
+            let intent = Intent {
+                root: f.root.to_str().unwrap().into(),
+                plan_revision: "a".repeat(64),
+                steps: vec![
+                    Step::CreateFolder { path: "New".into() },
+                    Step::RewriteReferences {
+                        resource: Resource::Downloads,
+                        before: images.insert(Some(before.clone())).unwrap(),
+                        after: images.insert(Some(after)).unwrap(),
+                    },
+                ],
+            };
+            lease.arm(&guard, &intent.plan_revision).unwrap();
+            prepare_with_downloads(&guard, intent, &images, Some(&lease)).unwrap();
+            if interrupted {
+                append(&guard, Event::BeginRollback).unwrap();
+            }
+            drop(lease);
+            drop(guard);
+            let recovery_guard = RecoveryReservation::acquire(&f.root).unwrap();
+            let mut lease = QueueLease::resume(&f.manager, &recovery_guard).unwrap();
+            let registry = f.manager.1.as_ref().unwrap();
+            let original = fs::read(registry).unwrap();
+            // External directory at proposed destination is not owned by this operation.
+            fs::create_dir(f.root.join("New")).unwrap();
+            fs::write(f.root.join("New/keep.pdf"), b"untouched").unwrap();
+            assert_eq!(
+                recovery::abort_preparation(&recovery_guard, &lease).unwrap(),
+                State::RolledBack
+            );
+            assert!(Activity::acquire(&f.manager.3).is_err());
+            lease.finish(&f.root).unwrap();
+            assert!(fence::read(registry).unwrap().is_none());
+            assert_eq!(fs::read(registry).unwrap(), original);
+            assert_eq!(fs::read(f.root.join("New/keep.pdf")).unwrap(), b"untouched");
+            drop(lease);
+            assert!(Activity::acquire(&f.manager.3).is_ok());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn abort_rejects_changed_reference_and_any_started_step() {
+        use super::super::coordination::QueueLease;
+        use crate::library_journal::{
+            Event, Images, Intent, Resource, Step, append, prepare_with_downloads, recovery,
+        };
+        use crate::library_mutations::{RecoveryReservation, Reservation};
+        let f = Fixture::new();
+        let path = f.root.join("99 - Catálogo/Acervo_Listas.json");
+        let before = fs::read(&path).unwrap();
+        let guard = Reservation::acquire(&f.root).unwrap();
+        let mut lease = QueueLease::acquire(&f.manager).unwrap();
+        let mut images = Images::default();
+        let intent = Intent {
+            root: f.root.to_str().unwrap().into(),
+            plan_revision: "a".repeat(64),
+            steps: vec![Step::RewriteReferences {
+                resource: Resource::Lists,
+                before: images.insert(Some(before.clone())).unwrap(),
+                after: images.insert(Some(b"[]".to_vec())).unwrap(),
+            }],
+        };
+        lease.arm(&guard, &intent.plan_revision).unwrap();
+        prepare_with_downloads(&guard, intent, &images, Some(&lease)).unwrap();
+        drop(lease);
+        drop(guard);
+        let guard = RecoveryReservation::acquire(&f.root).unwrap();
+        let lease = QueueLease::resume(&f.manager, &guard).unwrap();
+        let state = crate::library_journal::inspect(&f.root).unwrap();
+        fs::write(&path, b"external").unwrap();
+        assert!(recovery::abort_preparation(&guard, &lease).is_err());
+        assert_eq!(crate::library_journal::inspect(&f.root).unwrap(), state);
+        fs::write(&path, &before).unwrap();
+        // Separate fixture proves a BeginStep is never mistaken for untouched preparation.
+        let other = Fixture::new();
+        let (before, after) = other.plan();
+        let other_guard = Reservation::acquire(&other.root).unwrap();
+        let mut other_lease = QueueLease::acquire(&other.manager).unwrap();
+        let mut images = Images::default();
+        let intent = Intent {
+            root: other.root.to_str().unwrap().into(),
+            plan_revision: "a".repeat(64),
+            steps: vec![Step::RewriteReferences {
+                resource: Resource::Downloads,
+                before: images.insert(Some(before)).unwrap(),
+                after: images.insert(Some(after)).unwrap(),
+            }],
+        };
+        other_lease
+            .arm(&other_guard, &intent.plan_revision)
+            .unwrap();
+        prepare_with_downloads(&other_guard, intent, &images, Some(&other_lease)).unwrap();
+        append(&other_guard, Event::BeginStep { index: 0 }).unwrap();
+        drop(other_lease);
+        drop(other_guard);
+        let other_guard = RecoveryReservation::acquire(&other.root).unwrap();
+        let other_lease = QueueLease::resume(&other.manager, &other_guard).unwrap();
+        let initial = crate::library_journal::inspect(&other.root).unwrap();
+        assert!(recovery::abort_preparation(&other_guard, &other_lease).is_err());
+        assert_eq!(
+            crate::library_journal::inspect(&other.root).unwrap(),
+            initial
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fence_rejects_replaced_library_at_same_path() {
+        use super::super::{coordination::QueueLease, fence};
+        use crate::library_mutations::Reservation;
+        let f = Fixture::new();
+        let guard = Reservation::acquire(&f.root).unwrap();
+        let mut lease = QueueLease::acquire(&f.manager).unwrap();
+        lease.arm(&guard, &"a".repeat(64)).unwrap();
+        let registry = f.manager.1.as_ref().unwrap();
+        let marker = fence::read(registry).unwrap().unwrap();
+        assert!(marker.matches(&f.root, &"a".repeat(64)));
+        let old = f.dir.join("old-root");
+        fs::rename(&f.root, &old).unwrap();
+        fs::create_dir(&f.root).unwrap();
+        assert!(!marker.matches(&f.root, &"a".repeat(64)));
+        assert!(lease.require_fence(&f.root, &"a".repeat(64)).is_err());
+        fs::remove_dir(&f.root).unwrap();
+        fs::rename(old, &f.root).unwrap();
+        assert!(lease.require_fence(&f.root, &"a".repeat(64)).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn durable_fence_survives_restore_and_releases_only_matching_terminal_state() {
         use super::super::{
             coordination::{Activity, QueueLease},

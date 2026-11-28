@@ -59,7 +59,23 @@ impl FolderIdentity {
                 return Err("Origem física inválida ou simbólica.".into());
             }
         }
-        let meta = fs::symlink_metadata(&current).map_err(|e| e.to_string())?;
+        Self::capture_directory(&current)
+    }
+
+    pub(crate) fn capture_root(root: &Path) -> Result<Self, String> {
+        crate::library_editions::canonical_root(root)?;
+        let identity = Self::capture_directory(root)?;
+        if identity.created_ns.is_none() {
+            return Err("Identidade física da raiz sem data de criação verificável.".into());
+        }
+        Ok(identity)
+    }
+
+    fn capture_directory(path: &Path) -> Result<Self, String> {
+        let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+        if !meta.file_type().is_dir() {
+            return Err("Identidade exige diretório real.".into());
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;

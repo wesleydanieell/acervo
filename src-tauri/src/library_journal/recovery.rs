@@ -226,6 +226,76 @@ pub(crate) fn reconcile_reference(
     super::append_loaded(root, latest, event)
 }
 
+/// Abort only a verified preparation whose journal proves that no step ever
+/// began. A missing or incomplete journal is NOT evidence of non-execution.
+/// The fence stays armed until finish verifies the terminal queue state.
+#[allow(dead_code)]
+pub(crate) fn abort_preparation(
+    reservation: &RecoveryReservation,
+    lease: &crate::downloads::coordination::QueueLease,
+) -> Result<State, String> {
+    let root = reservation.root();
+    let journal = load(root)?.ok_or("Journal ausente.")?;
+    lease.require_fence(root, &journal.intent.plan_revision)?;
+    let pristine = journal.next == 1
+        && matches!(
+            journal.state,
+            State::Applying {
+                completed: 0,
+                in_flight: None
+            }
+        );
+    let abort_started = journal.next == 2
+        && matches!(
+            journal.state,
+            State::RollingBack {
+                remaining: 0,
+                in_flight: None
+            }
+        );
+    if !pristine && !abort_started {
+        return Err("Preparação não pode ser cancelada: etapas já iniciadas.".into());
+    }
+    // A preparation may contain directories not yet created by earlier steps.
+    // Prove reference baselines, but never delete or relocate physical entries.
+    for step in &journal.intent.steps {
+        if let Step::RewriteReferences {
+            resource, before, ..
+        } = step
+        {
+            let actual = match resource {
+                Resource::Downloads => {
+                    Some(lease.durable_capture(root, &journal.intent.plan_revision)?)
+                }
+                _ => images::capture_resource(root, *resource)?,
+            };
+            if Image::of(actual.as_deref())? != *before {
+                return Err("Referência mudou desde a preparação.".into());
+            }
+        }
+    }
+    let current = load(root)?.ok_or("Journal ausente.")?;
+    if current.checksum != journal.checksum {
+        return Err("Journal mudou durante cancelamento.".into());
+    }
+    if pristine {
+        super::append_loaded(root, current, super::Event::BeginRollback)?;
+    }
+    let current = load(root)?.ok_or("Journal ausente.")?;
+    if current.next != 2
+        || !matches!(
+            current.state,
+            State::RollingBack {
+                remaining: 0,
+                in_flight: None
+            }
+        )
+    {
+        return Err("Checkpoint de cancelamento divergente.".into());
+    }
+    super::append_loaded(root, current, super::Event::RolledBack)
+}
+
 /// Diagnostics only. No checkpoint, mutation or compensation is authorized.
 #[tauri::command]
 pub async fn inspect_library_recovery(

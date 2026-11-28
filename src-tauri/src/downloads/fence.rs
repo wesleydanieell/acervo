@@ -14,23 +14,27 @@ pub(super) struct Fence {
     version: u8,
     pub(super) root: String,
     pub(super) revision: String,
+    root_identity: crate::library_journal::FolderIdentity,
     checksum: String,
 }
 impl Fence {
     pub(super) fn new(root: &Path, revision: &str) -> Result<Self, String> {
+        let root_identity = crate::library_journal::FolderIdentity::capture_root(root)?;
         let root = root.to_str().ok_or("Raiz não UTF-8.")?.to_owned();
-        let checksum = crate::library_reference_impact::revision(&(1u8, &root, revision))?;
+        let checksum =
+            crate::library_reference_impact::revision(&(2u8, &root, revision, &root_identity))?;
         let value = Self {
-            version: 1,
+            version: 2,
             root,
             revision: revision.into(),
+            root_identity,
             checksum,
         };
         value.validate()?;
         Ok(value)
     }
     fn validate(&self) -> Result<(), String> {
-        if self.version != 1
+        if self.version != 2
             || !Path::new(&self.root).is_absolute()
             || self.root.len() > 4096
             || self.root.chars().any(char::is_control)
@@ -40,14 +44,22 @@ impl Fence {
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
             || self.checksum
-                != crate::library_reference_impact::revision(&(1u8, &self.root, &self.revision))?
+                != crate::library_reference_impact::revision(&(
+                    2u8,
+                    &self.root,
+                    &self.revision,
+                    &self.root_identity,
+                ))?
         {
             return Err("Cerca de recuperação da fila inválida.".into());
         }
         Ok(())
     }
     pub(super) fn matches(&self, root: &Path, revision: &str) -> bool {
-        root.to_str() == Some(&self.root) && self.revision == revision
+        root.to_str() == Some(&self.root)
+            && self.revision == revision
+            && crate::library_journal::FolderIdentity::capture_root(root)
+                .is_ok_and(|actual| actual == self.root_identity)
     }
 }
 fn path(registry: &Path) -> Result<PathBuf, String> {
