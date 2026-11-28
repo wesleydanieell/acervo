@@ -121,3 +121,5 @@ A fila possui adaptador interno de snapshots lógicos e substituição condicion
 A prévia estrutural também indica colisões físicas projetadas de futuras aquisições, incluindo arquivos movidos, novas pastas ocupando o nome planejado e ancestrais inválidos. Os bloqueios aparecem na interface; a análise não executa operações nem modifica downloads.
 
 A fila já dispõe de reserva exclusiva em memória para o futuro executor: operações comuns e workers de transferência/auto-import impedem a aquisição enquanto estiverem ativos, sem cancelamento automático. A reserva não sobrevive ao reinício; persistência da cerca de recuperação e execução estrutural continuam pendentes.
+
+A coordenação da fila agora possui cerca persistente experimental: durante futura execução, um marcador impede alterações e preserva a fila após reinício até haver evidência terminal compatível. A recuperação e liberação ainda não são expostas ao usuário; executor permanece desabilitado.

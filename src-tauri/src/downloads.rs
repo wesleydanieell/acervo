@@ -2,6 +2,7 @@
 pub(crate) mod coordination;
 pub(crate) mod recovery_adapter;
 use coordination::Activity;
+mod fence;
 pub(crate) mod restructure;
 use super::catalog_lists::CatalogTarget;
 use super::extension_network::{safe_url, secure_https_client};
@@ -327,6 +328,21 @@ impl DownloadManager {
             .app_config_dir()
             .ok()
             .map(|dir| dir.join("downloads.json"));
+        Self::restore_registry(path, |id| {
+            staged_path(app, id)
+                .ok()
+                .and_then(|path| fs::symlink_metadata(path).ok())
+                .filter(|meta| meta.is_file() && !meta.file_type().is_symlink())
+                .map(|meta| meta.len())
+        })
+    }
+
+    fn restore_registry(path: Option<PathBuf>, staged_size: impl Fn(&str) -> Option<u64>) -> Self {
+        // Corrupt or inaccessible fence is also a block, never a reason to
+        // rewrite the persisted queue or reconcile its volatile states.
+        let fenced = path
+            .as_deref()
+            .is_some_and(|path| !matches!(fence::read(path), Ok(None)));
         let result = match &path {
             Some(path) => read_download_registry(path),
             None => Err("Não foi possível acessar a pasta de configuração.".into()),
@@ -335,21 +351,19 @@ impl DownloadManager {
             Ok(records) => (records, None),
             Err(error) => (Vec::new(), Some(error)),
         };
-        for record in &mut records {
-            let staged = staged_path(app, &record.info.id).ok();
-            let staged_size = staged
-                .and_then(|path| fs::symlink_metadata(path).ok())
-                .filter(|meta| meta.is_file() && !meta.file_type().is_symlink())
-                .map(|meta| meta.len());
-            reconcile_restored(record, staged_size);
+        if !fenced {
+            for record in &mut records {
+                let size = staged_size(&record.info.id);
+                reconcile_restored(record, size);
+            }
         }
         let manager = Self(
             Arc::new(Mutex::new(records)),
             path,
             error,
-            Default::default(),
+            coordination::gate(fenced),
         );
-        if manager.2.is_none() {
+        if manager.2.is_none() && !fenced {
             let _ = manager.persist();
         }
         manager
