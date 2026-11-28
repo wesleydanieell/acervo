@@ -286,7 +286,10 @@ pub async fn preview_library_restructure(
                 .collect(),
         );
         preview.download_impact = Some(crate::downloads::restructure::preview(
-            root, &remap, &manager,
+            root,
+            &remap,
+            &manager,
+            &preview.created_folders,
         )?);
         preview.rule_impact = rules
             .as_ref()

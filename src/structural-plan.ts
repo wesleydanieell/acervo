@@ -5,7 +5,7 @@ export type StructuralPreview={
   version:number;filesystemRevision:string;planRevision:string|null;executionSupported:boolean;
   createdFolders:string[];movedFolders:{source:string;target:string;folders:number;files:number;books:number}[];
   referenceImpact:{works:{workId:number;title:string;associatedFiles:PathChange[];plannedDestination:PathChange|null}[];manualMetadata:PathChange[];editions:PathChange[];blockers:{path:string;reason:string}[];editionVerification:{checked:number;deferred:number;bytesReserved:number}};
-  downloadImpact:{changes:{id:string;title:string;status:string;plannedDestination:PathChange|null;catalogDestination:PathChange|null}[];blockers:{id:string;title:string;reason:string}[];destinationConflicts:{target:string;downloadIds:string[]}[]}|null;
+  downloadImpact:{changes:{id:string;title:string;status:string;plannedDestination:PathChange|null;catalogDestination:PathChange|null}[];blockers:{id:string;title:string;reason:string}[];destinationConflicts:{target:string;downloadIds:string[]}[];physicalConflicts:{downloadId:string;target:string;occupiedPath:string;reason:string}[]}|null;
   ruleImpact:{ruleName:string;enabled:boolean;destination:PathChange}[]|null;
 };
 export const folderParent=(path:string)=>path.split("/").slice(0,-1).join("/");
@@ -36,5 +36,5 @@ export function draftParents(folders:readonly string[],operations:readonly Struc
     .sort((a,b)=>a.localeCompare(b,"pt-BR"));
 }
 export function impactCounts(preview:StructuralPreview){
-  return {books:preview.movedFolders.reduce((n,folder)=>n+folder.books,0),works:preview.referenceImpact.works.length,blockers:preview.referenceImpact.blockers.length+(preview.downloadImpact?.blockers.length??0)+(preview.downloadImpact?.destinationConflicts.length??0)};
+  return {books:preview.movedFolders.reduce((n,folder)=>n+folder.books,0),works:preview.referenceImpact.works.length,blockers:preview.referenceImpact.blockers.length+(preview.downloadImpact?.blockers.length??0)+(preview.downloadImpact?.destinationConflicts.length??0)+(preview.downloadImpact?.physicalConflicts?.length??0)};
 }

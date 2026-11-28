@@ -1,6 +1,6 @@
 //! Logical, scoped download destination images. No URLs, staging paths or
 //! complete global registry backups enter a library journal.
-use super::restructure::analyze;
+use super::restructure::analyze_projected;
 use super::{
     DownloadManager, DownloadRecord, destination_parts, read_download_registry,
     write_download_registry,
@@ -159,12 +159,16 @@ pub(crate) fn plan(
     root: &Path,
     remap: &PathRemap<'_>,
     manager: &DownloadManager,
+    created: &[String],
 ) -> Result<Option<(Vec<u8>, Vec<u8>)>, String> {
     registry_path(manager)?;
     let records = manager.0.lock().map_err(|_| "Fila indisponível.")?;
     let infos = records.iter().map(|r| r.info.clone()).collect::<Vec<_>>();
-    let impact = analyze(root, remap, &infos)?;
-    if !impact.blockers.is_empty() || !impact.destination_conflicts.is_empty() {
+    let impact = analyze_projected(root, remap, &infos, created)?;
+    if !impact.blockers.is_empty()
+        || !impact.destination_conflicts.is_empty()
+        || !impact.physical_conflicts.is_empty()
+    {
         return Err("Fila possui bloqueios de reorganização.".into());
     }
     if impact.changes.is_empty() {
@@ -356,6 +360,7 @@ mod tests {
                 &self.root,
                 &PathRemap::new(vec![("A", "New")]),
                 &self.manager,
+                &[],
             )
             .unwrap()
             .unwrap()
@@ -445,7 +450,15 @@ mod tests {
         f.manager
             .change("ready-1", |r| r.info.status = "downloading".into());
         f.manager.persist().unwrap();
-        assert!(plan(&f.root, &PathRemap::new(vec![("A", "New")]), &f.manager).is_err());
+        assert!(
+            plan(
+                &f.root,
+                &PathRemap::new(vec![("A", "New")]),
+                &f.manager,
+                &[]
+            )
+            .is_err()
+        );
         assert_eq!(
             inspect(&f.root, &f.manager, &before, &after).unwrap(),
             Evidence::Conflict
@@ -470,6 +483,27 @@ mod tests {
     }
 
     #[test]
+    fn occupied_projected_destination_blocks_snapshot_plan_without_writes() {
+        let f = Fixture::new();
+        fs::create_dir_all(f.root.join("A/Future")).unwrap();
+        let file = f.root.join("A/Future/Book.pdf");
+        fs::write(&file, b"existing").unwrap();
+        let before = fs::read(f.manager.1.as_ref().unwrap()).unwrap();
+        assert!(
+            plan(
+                &f.root,
+                &PathRemap::new(vec![("A", "New")]),
+                &f.manager,
+                &[]
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(f.manager.1.as_ref().unwrap()).unwrap(), before);
+        assert_eq!(fs::read(file).unwrap(), b"existing");
+        assert!(!f.root.join("New").exists());
+    }
+
+    #[test]
     fn rejects_snapshot_changes_to_non_destination_fields_and_unbound_jobs() {
         let f = Fixture::new();
         let (before, after) = f.plan();
@@ -479,6 +513,14 @@ mod tests {
         f.manager
             .change("ready-1", |r| r.info.catalog_target = None);
         f.manager.persist().unwrap();
-        assert!(plan(&f.root, &PathRemap::new(vec![("A", "New")]), &f.manager).is_err());
+        assert!(
+            plan(
+                &f.root,
+                &PathRemap::new(vec![("A", "New")]),
+                &f.manager,
+                &[]
+            )
+            .is_err()
+        );
     }
 }

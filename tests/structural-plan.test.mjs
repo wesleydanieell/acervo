@@ -32,3 +32,8 @@ test("rename defaults to the original parent and protected nested paths are excl
   assert.equal(structuralPath(Array(81).fill("a").join("/")),false);
   assert.throws(()=>draftOperation("createFolder","",Array(79).fill("longname").join("/"),"new"));
 });
+
+test("physical download conflicts contribute to the blocker total",()=>{
+ const p={movedFolders:[],referenceImpact:{works:[],blockers:[]},downloadImpact:{blockers:[],destinationConflicts:[],physicalConflicts:[{target:"New/Book.pdf"}]}};
+ assert.equal(impactCounts(p).blockers,1);
+});
