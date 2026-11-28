@@ -859,6 +859,7 @@ pub fn run() {
         extension_host::browse_source,
         extension_host::list_source_descriptors,
         downloads::list_downloads,
+        downloads::structural_diagnostics::inspect_structural_status,
         downloads::queue_download,
         download_naming::preview_download_filename,
         downloads::start_waiting_downloads,

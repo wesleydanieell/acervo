@@ -4,6 +4,7 @@ pub(crate) mod recovery_adapter;
 use coordination::Activity;
 mod fence;
 pub(crate) mod restructure;
+pub(crate) mod structural_diagnostics;
 use super::catalog_lists::CatalogTarget;
 use super::extension_network::{safe_url, secure_https_client};
 use super::import_fingerprint::{FileFingerprint, fingerprint};

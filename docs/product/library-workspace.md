@@ -127,3 +127,5 @@ A coordenação da fila agora possui cerca persistente experimental: durante fut
 A recuperação interna agora reconcilia checkpoints interrompidos de referências JSON existentes e fila quando os bytes persistidos correspondem exatamente às imagens do journal. Divergências bloqueiam o avanço; SQLite e passos físicos ainda exigem validação adicional. Não há aplicação estrutural exposta.
 
 O protocolo interno de recuperação vincula o marcador à identidade física da raiz e permite cancelar uma preparação íntegra comprovadamente não iniciada, sem modificar livros ou pastas. Operações iniciadas ou journals incompletos continuam bloqueados; a interface de recuperação ainda está pendente.
+
+O diagnóstico de recuperação está disponível em Gerenciar → Diagnóstico de recuperação e Downloads → Recuperação. Diferencia bloqueios, indisponibilidade da biblioteca e estados do journal, sem executar mudanças. O usuário pode atualizar a consulta manualmente.

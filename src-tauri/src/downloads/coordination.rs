@@ -13,6 +13,14 @@ pub(super) struct Gate {
     fenced: bool,
 }
 pub(super) type SharedGate = Arc<Mutex<Gate>>;
+pub(super) fn diagnostic_flags(manager: &DownloadManager) -> Result<(bool, bool), String> {
+    let gate = manager
+        .3
+        .lock()
+        .map_err(|_| "Coordenador da fila indisponível.")?;
+    Ok((gate.exclusive, gate.fenced))
+}
+
 pub(super) fn gate(fenced: bool) -> SharedGate {
     Arc::new(Mutex::new(Gate {
         fenced,

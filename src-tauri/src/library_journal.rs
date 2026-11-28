@@ -427,6 +427,54 @@ fn load(root: &Path) -> Result<Option<Loaded>, String> {
     Ok(Some(loaded))
 }
 
+/// Diagnostic read only; does not prove permission to execute or abort.
+pub(crate) fn diagnostic_status(root: &Path) -> Result<Option<(String, State, bool)>, String> {
+    Ok(load(root)?.map(|value| {
+        let untouched = (value.next == 1
+            && matches!(
+                value.state,
+                State::Applying {
+                    completed: 0,
+                    in_flight: None
+                }
+            ))
+            || (value.next == 2
+                && matches!(
+                    value.state,
+                    State::RollingBack {
+                        remaining: 0,
+                        in_flight: None
+                    }
+                ));
+        (value.intent.plan_revision, value.state, untouched)
+    }))
+}
+
+pub(crate) fn preparation_incomplete(root: &Path) -> Result<bool, String> {
+    let Some(dir) = directory(root)? else {
+        return Ok(false);
+    };
+    // An absent initial checkpoint with a later checkpoint is a damaged
+    // chain, not merely an incomplete preparation.
+    for (i, entry) in fs::read_dir(dir).map_err(|e| e.to_string())?.enumerate() {
+        if i >= MAX_RECORDS * 2 {
+            return Ok(false);
+        }
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return Ok(false);
+        };
+        let kind = entry.file_type().map_err(|e| e.to_string())?;
+        if !(name == images::DIRECTORY && kind.is_dir()
+            || name.starts_with(".pending-") && name.ends_with(".tmp") && kind.is_file())
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 pub(crate) fn operation_status(root: &Path) -> Result<Option<(String, State)>, String> {
     Ok(load(root)?.map(|value| (value.intent.plan_revision, value.state)))
 }

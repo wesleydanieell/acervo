@@ -122,3 +122,8 @@ O journal reabre blobs por descritores validados, verifica tamanho e hash a cada
 ### Identidade da raiz e cancelamento de preparação
 
 Fence v2 vincula caminho canônico e revisão à identidade física de diretório (device, inode e birth time) no checksum. Revalida essa identidade antes de retomar, reescrever ou liberar. Sem birth time verificável ou com raiz substituída, falha fechada. A capacidade interna abort_preparation exige as reservas de recuperação/fila e journal íntegro contendo apenas Prepared ou Prepared + BeginRollback. Confere todas referências anteriores, revalida a cadeia e publica checkpoints de rollback sem executar operações físicas; o fence continua armado até finish verificar o estado terminal. Qualquer BeginStep, corrupção ou ausência de journal impede esse procedimento. Não é prova contra concorrência externa ou exclusão maliciosa de checkpoints, não resolve fences órfãos nem expõe escrita por IPC.
+
+
+### Diagnóstico estrutural somente leitura
+
+O IPC inspect_structural_status consulta o gate da fila, o fence e o journal, preferindo a raiz persistida no fence à seleção atual. Distingue preparação incompleta (sem registro inicial e apenas entradas de preparação), cadeia inválida, raiz indisponível ou com identidade divergente, revisão incompatível, operação preparada, pendente e terminal. O frontend exibe o diagnóstico no menu Gerenciar e na central Downloads, sem exigir biblioteca aberta. A consulta é observacional, não concede capacidades de recuperação, não modifica recursos e não garante consistência durante concorrência externa. A interface não permite liberar o marcador ou executar o cancelamento.
