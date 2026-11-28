@@ -134,6 +134,33 @@ pub(super) fn persist(dir: &Path, images: &Images) -> Result<(), String> {
     Ok(())
 }
 
+/// Re-read the exact referenced bytes after journal validation. Never trust a
+/// path supplied by the caller or a previous successful verification.
+pub(super) fn read_image(dir: &Path, image: &Image) -> Result<Option<Vec<u8>>, String> {
+    image.validate()?;
+    let Image::Bytes { length, sha256 } = image else {
+        return Ok(None);
+    };
+    let snapshots = dir.join(DIRECTORY);
+    if !fs::symlink_metadata(&snapshots)
+        .map_err(|e| e.to_string())?
+        .file_type()
+        .is_dir()
+    {
+        return Err("Diretório de snapshots inválido.".into());
+    }
+    let path = snapshots.join(format!("{sha256}.bin"));
+    let mut bytes = Vec::new();
+    crate::library_editions::open_regular(&path)?
+        .take(length + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if &Image::of(Some(&bytes))? != image {
+        return Err("Snapshot corrompido.".into());
+    }
+    Ok(Some(bytes))
+}
+
 pub(super) fn verify(dir: &Path, steps: &[Step]) -> Result<(), String> {
     let required = required(steps)?;
     let snapshots = dir.join(DIRECTORY);
@@ -156,19 +183,13 @@ pub(super) fn verify(dir: &Path, steps: &[Step]) -> Result<(), String> {
         if !seen.insert(hash.to_owned()) {
             return Err("Snapshot repetido.".into());
         }
-        let file = crate::library_editions::open_regular(&entry.path())?;
-        let mut bytes = Vec::new();
-        file.take(length + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| e.to_string())?;
-        if Image::of(Some(&bytes))?
-            != (Image::Bytes {
+        read_image(
+            dir,
+            &Image::Bytes {
                 length,
                 sha256: hash.into(),
-            })
-        {
-            return Err("Snapshot corrompido.".into());
-        }
+            },
+        )?;
     }
     if seen.len() != required.len() {
         return Err("Snapshot ausente.".into());
@@ -216,5 +237,35 @@ pub(super) fn capture_resource(root: &Path, resource: Resource) -> Result<Option
     match resource {
         Resource::LegacyCatalog => super::sqlite::capture_bytes(root),
         _ => capture_json(root, resource),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn read_image_distinguishes_missing_empty_and_corrupt_or_replaced_blobs() {
+        let f = super::super::tests::Fixture::new();
+        let dir = f.0.join("test-snapshots");
+        fs::create_dir(&dir).unwrap();
+        let mut images = Images::default();
+        let empty = images.insert(Some(vec![])).unwrap();
+        let exact = images.insert(Some(b"exact".to_vec())).unwrap();
+        persist(&dir, &images).unwrap();
+        assert_eq!(read_image(&dir, &Image::Missing).unwrap(), None);
+        assert_eq!(read_image(&dir, &empty).unwrap(), Some(vec![]));
+        assert_eq!(read_image(&dir, &exact).unwrap(), Some(b"exact".to_vec()));
+        let Image::Bytes { sha256, .. } = &exact else {
+            panic!()
+        };
+        let file = dir.join(DIRECTORY).join(format!("{sha256}.bin"));
+        fs::write(&file, b"wrong").unwrap();
+        assert!(read_image(&dir, &exact).is_err());
+        fs::remove_file(&file).unwrap();
+        let alternate = dir.join("alternate");
+        fs::write(&alternate, b"exact").unwrap();
+        std::os::unix::fs::symlink(&alternate, &file).unwrap();
+        assert!(read_image(&dir, &exact).is_err());
     }
 }

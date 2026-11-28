@@ -190,6 +190,19 @@ impl QueueLease {
         Ok(())
     }
 
+    /// Ensure the observed queue state is persisted before checkpointing it.
+    pub(crate) fn durable_capture(&self, root: &Path, revision: &str) -> Result<Vec<u8>, String> {
+        self.require_fence(root, revision)?;
+        let registry = self.registry()?;
+        crate::library_editions::open_regular(registry)?
+            .sync_all()
+            .map_err(|e| e.to_string())?;
+        crate::library_journal::sync_directory(
+            registry.parent().ok_or("Pasta de registro inválida.")?,
+        )?;
+        recovery_adapter::capture(root, &self.manager)
+    }
+
     pub(crate) fn manager(&self) -> &DownloadManager {
         &self.manager
     }

@@ -451,6 +451,19 @@ mod tests {
         lease.replace(&f.root, &before, &after).unwrap();
         assert_eq!(read()["evidence"], "after");
         assert_eq!(read()["stepIndex"], 0);
+        let state = recovery::reconcile_reference(&recovery_guard, &lease).unwrap();
+        assert_eq!(
+            state,
+            crate::library_journal::State::Applying {
+                completed: 1,
+                in_flight: None
+            }
+        );
+        assert_eq!(
+            recovery::reconcile_reference(&recovery_guard, &lease).unwrap(),
+            state
+        );
+        assert_eq!(read()["evidence"], serde_json::Value::Null);
     }
 
     #[test]
@@ -490,6 +503,74 @@ mod tests {
             f.manager.0.lock().unwrap()[0].info.planned_destination,
             "A/Future"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_checkpoints_follow_exact_reference_evidence_in_both_directions() {
+        use super::super::coordination::QueueLease;
+        use crate::library_journal::{
+            Event, Images, Intent, Resource, State, Step, append, prepare_with_downloads, recovery,
+        };
+        use crate::library_mutations::{RecoveryReservation, Reservation};
+        for (rollback, applied) in [(false, false), (false, true), (true, false), (true, true)] {
+            let f = Fixture::new();
+            let path = f.root.join("99 - Catálogo/Acervo_Listas.json");
+            let before = fs::read(&path).unwrap();
+            let after =
+                br#"[{"titulo":"Book","autor":"Author","local_indicado":"New/Future"}]"#.to_vec();
+            let guard = Reservation::acquire(&f.root).unwrap();
+            let mut lease = QueueLease::acquire(&f.manager).unwrap();
+            let mut images = Images::default();
+            let intent = Intent {
+                root: f.root.to_str().unwrap().into(),
+                plan_revision: "a".repeat(64),
+                steps: vec![Step::RewriteReferences {
+                    resource: Resource::Lists,
+                    before: images.insert(Some(before.clone())).unwrap(),
+                    after: images.insert(Some(after.clone())).unwrap(),
+                }],
+            };
+            lease.arm(&guard, &intent.plan_revision).unwrap();
+            prepare_with_downloads(&guard, intent, &images, Some(&lease)).unwrap();
+            append(&guard, Event::BeginStep { index: 0 }).unwrap();
+            if rollback {
+                fs::write(&path, &after).unwrap();
+                append(&guard, Event::StepApplied { index: 0 }).unwrap();
+                append(&guard, Event::BeginRollback).unwrap();
+                append(&guard, Event::BeginCompensation { index: 0 }).unwrap();
+            }
+            drop(lease);
+            drop(guard);
+            let recovery_guard = RecoveryReservation::acquire(&f.root).unwrap();
+            let lease = QueueLease::resume(&f.manager, &recovery_guard).unwrap();
+            let initial = crate::library_journal::inspect(&f.root).unwrap();
+            fs::write(&path, b"external").unwrap();
+            assert!(recovery::reconcile_reference(&recovery_guard, &lease).is_err());
+            assert_eq!(crate::library_journal::inspect(&f.root).unwrap(), initial);
+            let actual = if applied { &after } else { &before };
+            fs::write(&path, actual).unwrap();
+            let state = if rollback {
+                State::RollingBack {
+                    remaining: usize::from(applied),
+                    in_flight: None,
+                }
+            } else {
+                State::Applying {
+                    completed: usize::from(applied),
+                    in_flight: None,
+                }
+            };
+            assert_eq!(
+                recovery::reconcile_reference(&recovery_guard, &lease).unwrap(),
+                state
+            );
+            assert_eq!(
+                recovery::reconcile_reference(&recovery_guard, &lease).unwrap(),
+                state
+            );
+            assert_eq!(fs::read(&path).unwrap(), *actual);
+        }
     }
 
     #[cfg(unix)]

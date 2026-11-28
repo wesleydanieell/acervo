@@ -643,6 +643,10 @@ pub(crate) fn append(
 ) -> Result<State, String> {
     let root = reservation.root();
     let current = load(root)?.ok_or("Journal ausente.")?;
+    append_loaded(root, current, event)
+}
+
+fn append_loaded(root: &Path, current: Loaded, event: Event) -> Result<State, String> {
     let next = current.state.advance(&event, current.intent.steps.len())?;
     if current.next >= MAX_RECORDS {
         return Err("Journal excede limite.".into());

@@ -123,3 +123,5 @@ A prévia estrutural também indica colisões físicas projetadas de futuras aqu
 A fila já dispõe de reserva exclusiva em memória para o futuro executor: operações comuns e workers de transferência/auto-import impedem a aquisição enquanto estiverem ativos, sem cancelamento automático. A reserva não sobrevive ao reinício; persistência da cerca de recuperação e execução estrutural continuam pendentes.
 
 A coordenação da fila agora possui cerca persistente experimental: durante futura execução, um marcador impede alterações e preserva a fila após reinício até haver evidência terminal compatível. A recuperação e liberação ainda não são expostas ao usuário; executor permanece desabilitado.
+
+A recuperação interna agora reconcilia checkpoints interrompidos de referências JSON existentes e fila quando os bytes persistidos correspondem exatamente às imagens do journal. Divergências bloqueiam o avanço; SQLite e passos físicos ainda exigem validação adicional. Não há aplicação estrutural exposta.
