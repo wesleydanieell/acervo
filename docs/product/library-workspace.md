@@ -129,3 +129,5 @@ A recuperação interna agora reconcilia checkpoints interrompidos de referênci
 O protocolo interno de recuperação vincula o marcador à identidade física da raiz e permite cancelar uma preparação íntegra comprovadamente não iniciada, sem modificar livros ou pastas. Operações iniciadas ou journals incompletos continuam bloqueados; a interface de recuperação ainda está pendente.
 
 O diagnóstico de recuperação está disponível em Gerenciar → Diagnóstico de recuperação e Downloads → Recuperação. Diferencia bloqueios, indisponibilidade da biblioteca e estados do journal, sem executar mudanças. O usuário pode atualizar a consulta manualmente.
+
+O executor interno experimental já possui movimentação de pastas existentes com prova de subárvore, renomeação sem sobrescrita e reconhecimento de compensação interrompida. Journals terminais podem ser arquivados internamente sem perder snapshots. A aplicação de planos estruturais continua desabilitada até integração e testes completos.

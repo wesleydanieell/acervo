@@ -1,6 +1,7 @@
 //! Durable, append-only structural journal. No filesystem executor is exposed.
 mod images;
 mod json;
+pub(crate) mod physical;
 pub(crate) mod recovery;
 mod sqlite;
 use crate::library_reference_impact::revision;
@@ -29,6 +30,8 @@ pub(crate) enum Step {
         source: String,
         target: String,
         identity: FolderIdentity,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proof: Option<physical::MoveProof>,
     },
     RewriteReferences {
         resource: Resource,
@@ -143,7 +146,11 @@ impl Intent {
                     source,
                     target,
                     identity,
+                    proof,
                 } => {
+                    if let Some(proof) = proof {
+                        proof.validate()?;
+                    }
                     if identity.inode == 0 {
                         return Err("Identidade inválida.".into());
                     }
@@ -543,6 +550,45 @@ pub(crate) fn confirm_terminal_queue(
     sync_directory(&directory(root)?.ok_or("Journal ausente.")?)
 }
 
+/// Archive a validated terminal journal without overwriting existing history.
+#[allow(dead_code)]
+pub(crate) fn archive_terminal(
+    reservation: &crate::library_mutations::Reservation,
+    lease: &crate::downloads::coordination::QueueLease,
+) -> Result<Option<String>, String> {
+    lease.require_unfenced()?;
+    let root = reservation.root();
+    let Some(current) = load(root)? else {
+        return Ok(None);
+    };
+    if current.state.pending() {
+        return Err("Journal pendente não pode ser arquivado.".into());
+    }
+    let source = directory(root)?.ok_or("Journal ausente.")?;
+    let service = source.parent().ok_or("Pasta de serviço ausente.")?;
+    let history = service.join(".acervo-structural-history");
+    match fs::symlink_metadata(&history) {
+        Ok(m) if m.file_type().is_dir() => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir(&history).map_err(|e| e.to_string())?;
+            sync_directory(service)?;
+        }
+        _ => return Err("Diretório de histórico inválido.".into()),
+    }
+    sync_directory(&source)?;
+    sync_directory(&history)?;
+    sync_directory(service)?;
+    let name = current.checksum.clone();
+    let latest = load(root)?.ok_or("Journal ausente.")?;
+    if latest.checksum != name {
+        return Err("Journal mudou durante arquivamento.".into());
+    }
+    crate::rename_without_replace(&source, &history.join(&name)).map_err(|e| e.to_string())?;
+    sync_directory(&history)?;
+    sync_directory(service)?;
+    Ok(Some(name))
+}
+
 pub(crate) fn inspect(root: &Path) -> Result<Option<State>, String> {
     Ok(load(root)?.map(|value| value.state))
 }
@@ -639,6 +685,11 @@ pub(crate) fn prepare_with_downloads(
     }
     images::validate_inputs(&intent.steps, snapshots)?;
     for step in &intent.steps {
+        if matches!(step, Step::MoveFolder { proof: Some(_), .. })
+            && physical::classify_verified(root, step)? != recovery::Evidence::Before
+        {
+            return Err("Prova da subárvore mudou antes do journal.".into());
+        }
         match step {
             Step::MoveFolder {
                 source, identity, ..
@@ -745,6 +796,7 @@ mod tests {
                         source: "A".into(),
                         target: "New/A".into(),
                         identity: FolderIdentity::capture(&self.0, "A").unwrap(),
+                        proof: None,
                     },
                 ],
             }

@@ -127,3 +127,8 @@ Fence v2 vincula caminho canônico e revisão à identidade física de diretóri
 ### Diagnóstico estrutural somente leitura
 
 O IPC inspect_structural_status consulta o gate da fila, o fence e o journal, preferindo a raiz persistida no fence à seleção atual. Distingue preparação incompleta (sem registro inicial e apenas entradas de preparação), cadeia inválida, raiz indisponível ou com identidade divergente, revisão incompatível, operação preparada, pendente e terminal. O frontend exibe o diagnóstico no menu Gerenciar e na central Downloads, sem exigir biblioteca aberta. A consulta é observacional, não concede capacidades de recuperação, não modifica recursos e não garante consistência durante concorrência externa. A interface não permite liberar o marcador ou executar o cancelamento.
+
+
+### Movimentação física verificada e arquivamento
+
+O módulo library_journal/physical.rs constrói MoveProof de pais existentes e digest limitado de subárvore (identidade, metadados selecionados e conteúdo). A execução interna exige fence e etapa inFlight com prova, compara estado físico anterior/posterior, faz rename sem substituição e sincroniza os pais antes de registrar checkpoint. A compensação usa o mesmo contrato na direção inversa; uma renomeação já realizada pode ser reconhecida. Provas antigas não autorizam execução. Não é snapshot atômico nem proteção contra concorrência externa, e não integra outras referências ou criação de pastas. archive_terminal move um journal terminal completo para histórico identificado pelo checksum final, com reserva exclusiva e fence ausente, sem sobrescrita, preservando checkpoints e blobs. Não oferece ainda listagem, retenção ou undo; checksum repetido impede sobrescrita. Nenhuma execução estrutural exposta.

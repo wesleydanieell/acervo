@@ -575,6 +575,134 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn physical_move_checkpoints_recover_and_compensate_without_overwrite() {
+        use super::super::coordination::QueueLease;
+        use crate::library_journal::{
+            Event, Images, Intent, State, append, archive_terminal, physical,
+            prepare_with_downloads,
+        };
+        use crate::library_mutations::{RecoveryReservation, Reservation};
+        let f = Fixture::new();
+        fs::create_dir_all(f.root.join("A/Sub")).unwrap();
+        fs::write(f.root.join("A/Sub/Book.pdf"), b"original").unwrap();
+        fs::write(f.root.join("A/Empty"), b"").unwrap();
+        fs::create_dir(f.root.join("Destination")).unwrap();
+        let guard = Reservation::acquire(&f.root).unwrap();
+        let step = physical::build_move(&guard, "A", "Destination/A").unwrap();
+        let mut lease = QueueLease::acquire(&f.manager).unwrap();
+        let intent = Intent {
+            root: f.root.to_str().unwrap().into(),
+            plan_revision: "a".repeat(64),
+            steps: vec![step],
+        };
+        lease.arm(&guard, &intent.plan_revision).unwrap();
+        prepare_with_downloads(&guard, intent, &Images::default(), Some(&lease)).unwrap();
+        assert!(archive_terminal(&guard, &lease).is_err());
+        assert!(physical::apply(&guard, &lease).is_err());
+        append(&guard, Event::BeginStep { index: 0 }).unwrap();
+        fs::create_dir(f.root.join("Destination/A")).unwrap();
+        assert!(physical::apply(&guard, &lease).is_err());
+        assert_eq!(
+            fs::read(f.root.join("A/Sub/Book.pdf")).unwrap(),
+            b"original"
+        );
+        fs::remove_dir(f.root.join("Destination/A")).unwrap();
+        fs::write(f.root.join("A/Sub/Book.pdf"), b"modified").unwrap();
+        assert!(physical::apply(&guard, &lease).is_err());
+        // Restore the original content and rebuild in a separate fixture below;
+        // the mtime evidence intentionally refuses even a same-content rewrite.
+        drop(lease);
+        drop(guard);
+
+        let f = Fixture::new();
+        fs::create_dir_all(f.root.join("A/Sub")).unwrap();
+        fs::write(f.root.join("A/Sub/Book.pdf"), b"original").unwrap();
+        fs::write(f.root.join("A/Empty"), b"").unwrap();
+        fs::create_dir(f.root.join("Destination")).unwrap();
+        let guard = Reservation::acquire(&f.root).unwrap();
+        let step = physical::build_move(&guard, "A", "Destination/A").unwrap();
+        let mut lease = QueueLease::acquire(&f.manager).unwrap();
+        let intent = Intent {
+            root: f.root.to_str().unwrap().into(),
+            plan_revision: "b".repeat(64),
+            steps: vec![step],
+        };
+        lease.arm(&guard, &intent.plan_revision).unwrap();
+        prepare_with_downloads(&guard, intent, &Images::default(), Some(&lease)).unwrap();
+        append(&guard, Event::BeginStep { index: 0 }).unwrap();
+        assert_eq!(
+            physical::apply(&guard, &lease).unwrap(),
+            State::Applying {
+                completed: 1,
+                in_flight: None
+            }
+        );
+        assert!(!f.root.join("A").exists());
+        assert_eq!(
+            fs::read(f.root.join("Destination/A/Sub/Book.pdf")).unwrap(),
+            b"original"
+        );
+        append(&guard, Event::BeginRollback).unwrap();
+        append(&guard, Event::BeginCompensation { index: 0 }).unwrap();
+        // Simulate interruption after filesystem rename but before checkpoint.
+        fs::rename(f.root.join("Destination/A"), f.root.join("A")).unwrap();
+        drop(lease);
+        drop(guard);
+        let recovery_guard = RecoveryReservation::acquire(&f.root).unwrap();
+        let lease = QueueLease::resume(&f.manager, &recovery_guard).unwrap();
+        assert_eq!(
+            physical::recover(&recovery_guard, &lease).unwrap(),
+            State::RollingBack {
+                remaining: 0,
+                in_flight: None
+            }
+        );
+        assert_eq!(
+            fs::read(f.root.join("A/Sub/Book.pdf")).unwrap(),
+            b"original"
+        );
+        assert!(!f.root.join("Destination/A").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_terminal_keeps_exact_journal_and_allows_new_preparation() {
+        use super::super::coordination::QueueLease;
+        use crate::library_journal::{
+            Event, Images, Intent, Step, append, archive_terminal, prepare_with_downloads,
+        };
+        use crate::library_mutations::Reservation;
+        let f = Fixture::new();
+        let guard = Reservation::acquire(&f.root).unwrap();
+        let mut lease = QueueLease::acquire(&f.manager).unwrap();
+        let intent = Intent {
+            root: f.root.to_str().unwrap().into(),
+            plan_revision: "a".repeat(64),
+            steps: vec![Step::CreateFolder { path: "New".into() }],
+        };
+        lease.arm(&guard, &intent.plan_revision).unwrap();
+        prepare_with_downloads(&guard, intent, &Images::default(), Some(&lease)).unwrap();
+        append(&guard, Event::BeginRollback).unwrap();
+        append(&guard, Event::RolledBack).unwrap();
+        assert!(archive_terminal(&guard, &lease).is_err());
+        let active = f.root.join("99 - Catálogo/.acervo-structural-journal");
+        let before = fs::read(active.join("000000.json")).unwrap();
+        lease.finish(&f.root).unwrap();
+        let name = archive_terminal(&guard, &lease).unwrap().unwrap();
+        let archived = f
+            .root
+            .join("99 - Catálogo/.acervo-structural-history")
+            .join(name);
+        assert_eq!(fs::read(archived.join("000000.json")).unwrap(), before);
+        assert!(archived.join("000002.json").is_file());
+        assert!(!active.exists());
+        assert!(archive_terminal(&guard, &lease).unwrap().is_none());
+        lease.arm(&guard, &"b".repeat(64)).unwrap();
+        assert!(archived.join("000000.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn untouched_preparation_can_be_aborted_even_after_interrupted_abort() {
         use super::super::{
             coordination::{Activity, QueueLease},

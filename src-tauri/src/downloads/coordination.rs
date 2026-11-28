@@ -141,6 +141,16 @@ impl QueueLease {
         self.fence = Some(marker);
         Ok(())
     }
+    pub(crate) fn require_unfenced(&self) -> Result<(), String> {
+        if self.fence.is_some() || fence::read(self.registry()?)?.is_some() {
+            return Err("Resolva o marcador de recuperação antes de arquivar.".into());
+        }
+        let (_, fenced) = diagnostic_flags(&self.manager)?;
+        if fenced {
+            return Err("Fila ainda bloqueada.".into());
+        }
+        Ok(())
+    }
     pub(crate) fn require_fence(&self, root: &Path, revision: &str) -> Result<(), String> {
         let marker = self.fence.as_ref().ok_or("Cerca durável não publicada.")?;
         if !marker.matches(root, revision)

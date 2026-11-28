@@ -60,7 +60,11 @@ fn classify(root: &Path, step: &Step) -> Result<Evidence, String> {
             source,
             target,
             identity,
+            proof,
         } => {
+            if proof.is_some() {
+                return super::physical::classify_verified(root, step);
+            }
             // Without birth time, inode reuse cannot be distinguished reliably.
             if identity.created_ns.is_none() {
                 return Ok(Unsupported);
