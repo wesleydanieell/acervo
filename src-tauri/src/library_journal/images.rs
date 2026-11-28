@@ -46,6 +46,16 @@ impl Image {
 #[derive(Default)]
 pub(crate) struct Images(BTreeMap<String, Vec<u8>>);
 impl Images {
+    pub(super) fn get(&self, image: &Image) -> Result<&[u8], String> {
+        match image {
+            Image::Bytes { sha256, .. } => self
+                .0
+                .get(sha256)
+                .map(Vec::as_slice)
+                .ok_or("Snapshot ausente.".into()),
+            Image::Missing => Err("Recurso exige imagem existente.".into()),
+        }
+    }
     #[allow(dead_code)]
     pub(crate) fn insert(&mut self, bytes: Option<Vec<u8>>) -> Result<Image, String> {
         let image = Image::of(bytes.as_deref())?;

@@ -10,23 +10,23 @@ use std::{
 #[derive(Debug, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct DownloadImpact {
-    changes: Vec<DownloadChange>,
-    blockers: Vec<DownloadBlocker>,
-    destination_conflicts: Vec<DestinationConflict>,
+    pub(super) changes: Vec<DownloadChange>,
+    pub(super) blockers: Vec<DownloadBlocker>,
+    pub(super) destination_conflicts: Vec<DestinationConflict>,
     pub(crate) revision: String,
 }
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct DownloadChange {
-    id: String,
+pub(super) struct DownloadChange {
+    pub(super) id: String,
     title: String,
     status: String,
-    planned_destination: Option<PathChange>,
-    catalog_destination: Option<PathChange>,
+    pub(super) planned_destination: Option<PathChange>,
+    pub(super) catalog_destination: Option<PathChange>,
 }
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct DownloadBlocker {
+pub(super) struct DownloadBlocker {
     id: String,
     title: String,
     reason: &'static str,
@@ -34,7 +34,7 @@ struct DownloadBlocker {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct DestinationConflict {
+pub(super) struct DestinationConflict {
     target: String,
     download_ids: Vec<String>,
 }
@@ -118,7 +118,7 @@ pub(crate) fn preview(
     analyze(root, remap, &manager.snapshot()?)
 }
 
-fn analyze(
+pub(super) fn analyze(
     root: &Path,
     remap: &PathRemap<'_>,
     records: &[DownloadInfo],

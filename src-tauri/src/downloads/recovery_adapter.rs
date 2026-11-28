@@ -1,0 +1,484 @@
+//! Logical, scoped download destination images. No URLs, staging paths or
+//! complete global registry backups enter a library journal.
+use super::restructure::analyze;
+use super::{
+    DownloadManager, DownloadRecord, destination_parts, read_download_registry,
+    write_download_registry,
+};
+use crate::{
+    catalog_lists::CatalogTarget,
+    library_reference_impact::{PathRemap, revision},
+};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+const MAX_BYTES: usize = 1024 * 1024;
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Entry {
+    id: String,
+    identity: String,
+    status: String,
+    pending_import: bool,
+    planned_destination: String,
+    catalog_target: Option<CatalogTarget>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Snapshot {
+    version: u8,
+    root: String,
+    entries: Vec<Entry>,
+}
+
+fn snapshot(root: &Path, records: &[DownloadRecord]) -> Result<Snapshot, String> {
+    let root = root.to_str().ok_or("Raiz não UTF-8.")?;
+    let mut entries = Vec::new();
+    for record in records {
+        let info = &record.info;
+        let bound = info
+            .catalog_target
+            .as_ref()
+            .map(|target| target.root.as_str());
+        let pending = info
+            .import_intent
+            .as_ref()
+            .is_some_and(|intent| intent.root == root)
+            || ((bound == Some(root) || bound.is_none()) && info.import_intent.is_some());
+        if !pending && (info.status == "saved" || bound.is_some_and(|r| r != root)) {
+            continue;
+        }
+        // Hash identities and transfer metadata, but never persist credentials or URL strings.
+        let target_identity = info
+            .catalog_target
+            .as_ref()
+            .map(|t| (&t.root, &t.title, &t.author, t.legacy_id));
+        let identity = revision(&(
+            1u8,
+            &info.id,
+            &info.title,
+            &info.source_name,
+            &info.format,
+            &info.filename,
+            &info.filename_suffix,
+            &info.naming_preset,
+            &info.edition,
+            target_identity,
+            info.auto_import,
+            info.catalog_linked,
+            &info.import_intent,
+            &record.url,
+            &record.etag,
+        ))?;
+        entries.push(Entry {
+            id: info.id.clone(),
+            identity,
+            status: info.status.clone(),
+            pending_import: pending,
+            planned_destination: info.planned_destination.clone(),
+            catalog_target: info.catalog_target.clone(),
+        });
+    }
+    entries.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(Snapshot {
+        version: 1,
+        root: root.into(),
+        entries,
+    })
+}
+fn encode(value: &Snapshot) -> Result<Vec<u8>, String> {
+    let bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
+    if bytes.len() > MAX_BYTES {
+        return Err("Snapshot da fila excede 1 MiB.".into());
+    }
+    Ok(bytes)
+}
+fn decode(bytes: &[u8], root: &Path) -> Result<Snapshot, String> {
+    if bytes.len() > MAX_BYTES {
+        return Err("Snapshot da fila excede 1 MiB.".into());
+    }
+    let s: Snapshot = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    if s.version != 1
+        || root.to_str() != Some(&s.root)
+        || s.entries.len() > super::MAX_HISTORY
+        || s.entries.windows(2).any(|w| w[0].id >= w[1].id)
+        || encode(&s)? != bytes
+    {
+        return Err("Snapshot da fila inválido ou não canônico.".into());
+    }
+    Ok(s)
+}
+
+fn registry_equivalent(a: &[DownloadRecord], b: &[DownloadRecord]) -> Result<bool, String> {
+    // Compare the entire persisted model before replacing it. Do not overwrite
+    // disk state changed outside this manager, even for another library.
+    let serialize = |items: &[DownloadRecord]| {
+        crate::library_reference_impact::revision(
+            &items
+                .iter()
+                .map(|r| (&r.info, &r.url, &r.etag))
+                .collect::<Vec<_>>(),
+        )
+    };
+    Ok(serialize(a)? == serialize(b)?)
+}
+fn registry_path(manager: &DownloadManager) -> Result<&Path, String> {
+    if let Some(error) = &manager.2 {
+        return Err(error.clone());
+    }
+    manager
+        .1
+        .as_deref()
+        .ok_or("Registro de downloads indisponível.".into())
+}
+fn check_disk(manager: &DownloadManager, records: &[DownloadRecord]) -> Result<(), String> {
+    let disk = read_download_registry(registry_path(manager)?)?;
+    if !registry_equivalent(records, &disk)? {
+        return Err("Fila em memória diverge do registro persistido.".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn capture(root: &Path, manager: &DownloadManager) -> Result<Vec<u8>, String> {
+    let records = manager.0.lock().map_err(|_| "Fila indisponível.")?;
+    check_disk(manager, &records)?;
+    encode(&snapshot(root, &records)?)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Evidence {
+    Before,
+    After,
+    Conflict,
+}
+
+/// Planned images cover all potentially relevant non-historical records. The
+/// writer must revalidate them under the same queue mutex before publishing.
+#[allow(dead_code)]
+pub(crate) fn plan(
+    root: &Path,
+    remap: &PathRemap<'_>,
+    manager: &DownloadManager,
+) -> Result<Option<(Vec<u8>, Vec<u8>)>, String> {
+    registry_path(manager)?;
+    let records = manager.0.lock().map_err(|_| "Fila indisponível.")?;
+    let infos = records.iter().map(|r| r.info.clone()).collect::<Vec<_>>();
+    let impact = analyze(root, remap, &infos)?;
+    if !impact.blockers.is_empty() || !impact.destination_conflicts.is_empty() {
+        return Err("Fila possui bloqueios de reorganização.".into());
+    }
+    if impact.changes.is_empty() {
+        return Ok(None);
+    }
+    check_disk(manager, &records)?;
+    let before = snapshot(root, &records)?;
+    let mut after = before.clone();
+    for change in impact.changes {
+        let item = after
+            .entries
+            .iter_mut()
+            .find(|item| item.id == change.id)
+            .ok_or("Download não encontrado no snapshot.")?;
+        if let Some(path) = change.planned_destination {
+            item.planned_destination = path.after;
+        }
+        if let Some(path) = change.catalog_destination {
+            item.catalog_target
+                .as_mut()
+                .ok_or("Ficha ausente.")?
+                .destination = path.after;
+        }
+    }
+    pair(&before, &after)?;
+    Ok(Some((encode(&before)?, encode(&after)?)))
+}
+
+fn valid_destination(path: &str) -> bool {
+    path == "." || (destination_parts(path).is_ok() && !path.contains(':'))
+}
+fn pair(before: &Snapshot, after: &Snapshot) -> Result<(), String> {
+    if before.root != after.root || before.entries.len() != after.entries.len() {
+        return Err("Escopo do snapshot divergiu.".into());
+    }
+    for (a, b) in before.entries.iter().zip(&after.entries) {
+        let mut unchanged = b.clone();
+        unchanged.planned_destination = a.planned_destination.clone();
+        match (&a.catalog_target, &mut unchanged.catalog_target) {
+            (Some(a), Some(b)) => b.destination = a.destination.clone(),
+            (None, None) => {}
+            _ => return Err("Vínculo da aquisição mudou.".into()),
+        }
+        if &unchanged != a {
+            return Err("Snapshot tenta alterar identidade ou estado do download.".into());
+        }
+        if a != b
+            && (a.pending_import
+                || !matches!(
+                    a.status.as_str(),
+                    "ready" | "paused" | "failed" | "cancelled"
+                )
+                || a.catalog_target
+                    .as_ref()
+                    .is_none_or(|t| t.root != before.root)
+                || !valid_destination(&b.planned_destination)
+                || b.catalog_target
+                    .as_ref()
+                    .is_none_or(|t| !valid_destination(&t.destination)))
+        {
+            return Err("Download não pode ser remapeado com segurança.".into());
+        }
+    }
+    Ok(())
+}
+#[allow(dead_code)]
+pub(crate) fn inspect(
+    root: &Path,
+    manager: &DownloadManager,
+    before: &[u8],
+    after: &[u8],
+) -> Result<Evidence, String> {
+    let before = decode(before, root)?;
+    let after = decode(after, root)?;
+    pair(&before, &after)?;
+    let records = manager.0.lock().map_err(|_| "Fila indisponível.")?;
+    check_disk(manager, &records)?;
+    let actual = snapshot(root, &records)?;
+    Ok(if actual == before {
+        Evidence::Before
+    } else if actual == after {
+        Evidence::After
+    } else {
+        Evidence::Conflict
+    })
+}
+
+/// Internal only: the future executor must hold a library reservation and
+/// journal intent. Registry replacement and memory publication are serialized
+/// with all ordinary queue writers. A failure leaves memory untouched.
+#[allow(dead_code)]
+pub(crate) fn replace(
+    root: &Path,
+    manager: &DownloadManager,
+    expected: &[u8],
+    desired: &[u8],
+) -> Result<(), String> {
+    let before = decode(expected, root)?;
+    let after = decode(desired, root)?;
+    pair(&before, &after)?;
+    let path = registry_path(manager)?;
+    let mut records = manager.0.lock().map_err(|_| "Fila indisponível.")?;
+    check_disk(manager, &records)?;
+    let actual = snapshot(root, &records)?;
+    if actual == after {
+        return Ok(());
+    }
+    if actual != before {
+        return Err("Fila divergiu do snapshot esperado.".into());
+    }
+    let mut next = records.clone();
+    for (a, b) in before.entries.iter().zip(&after.entries) {
+        if a == b {
+            continue;
+        }
+        let item = next
+            .iter_mut()
+            .find(|item| item.info.id == a.id)
+            .ok_or("Download ausente.")?;
+        item.info.planned_destination = b.planned_destination.clone();
+        item.info.catalog_target = b.catalog_target.clone();
+    }
+    if snapshot(root, &next)? != after {
+        return Err("Pós-condição da fila divergente.".into());
+    }
+    write_download_registry(path, &next)?;
+    *records = next;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{DownloadInfo, RUNNING};
+    use super::*;
+    use std::{
+        fs,
+        sync::{Arc, Mutex, atomic::AtomicU8},
+    };
+    struct Fixture {
+        root: std::path::PathBuf,
+        dir: std::path::PathBuf,
+        manager: DownloadManager,
+    }
+    impl Fixture {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "acervo-queue-adapter-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::create_dir_all(dir.join("library")).unwrap();
+            let dir = fs::canonicalize(dir).unwrap();
+            let root = dir.join("library");
+            let r = root.to_str().unwrap();
+            crate::catalog_lists::import_catalog_json(
+                r.into(),
+                r#"[{"titulo":"Book","autor":"Author","local_indicado":"A/Future"}]"#.into(),
+            )
+            .unwrap();
+            let record = |id: &str, status: &str, bound: Option<&str>| {
+                let info:DownloadInfo=serde_json::from_value(serde_json::json!({
+                    "id":id,"title":"Book","sourceName":"Fixture","format":"pdf","filename":"Book.pdf",
+                    "plannedDestination":"A/Future","status":status,"downloadedBytes":0,"totalBytes":null,
+                    "error":"","savedPath":if status=="saved"{"A/Book.pdf"}else{""},
+                    "catalogTarget":bound.map(|root|CatalogTarget{root:root.into(),title:"Book".into(),author:"Author".into(),destination:"A/Future".into(),legacy_id:None})
+                })).unwrap();
+                DownloadRecord {
+                    info,
+                    url: "https://example.org/book.pdf?token=private".into(),
+                    etag: String::new(),
+                    control: Arc::new(AtomicU8::new(RUNNING)),
+                }
+            };
+            let records = vec![
+                record("ready-1", "ready", Some(r)),
+                record("saved-1", "saved", Some(r)),
+                record("other-1", "paused", Some("/other")),
+            ];
+            let path = dir.join("downloads.json");
+            write_download_registry(&path, &records).unwrap();
+            let manager = DownloadManager(Arc::new(Mutex::new(records)), Some(path), None);
+            Self { root, dir, manager }
+        }
+        fn plan(&self) -> (Vec<u8>, Vec<u8>) {
+            plan(
+                &self.root,
+                &PathRemap::new(vec![("A", "New")]),
+                &self.manager,
+            )
+            .unwrap()
+            .unwrap()
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn scoped_roundtrip_updates_disk_and_memory_without_leaking_urls_or_history() {
+        let f = Fixture::new();
+        let (before, after) = f.plan();
+        assert!(!String::from_utf8_lossy(&before).contains("token=private"));
+        assert!(!String::from_utf8_lossy(&before).contains("saved-1"));
+        assert!(!String::from_utf8_lossy(&before).contains("other-1"));
+        assert_eq!(
+            inspect(&f.root, &f.manager, &before, &after).unwrap(),
+            Evidence::Before
+        );
+        replace(&f.root, &f.manager, &before, &after).unwrap();
+        replace(&f.root, &f.manager, &before, &after).unwrap();
+        assert_eq!(
+            inspect(&f.root, &f.manager, &before, &after).unwrap(),
+            Evidence::After
+        );
+        let records = read_download_registry(f.manager.1.as_ref().unwrap()).unwrap();
+        assert_eq!(records[0].info.planned_destination, "New/Future");
+        assert_eq!(
+            records[0].info.catalog_target.as_ref().unwrap().destination,
+            "New/Future"
+        );
+        assert_eq!(records[1].info.saved_path, "A/Book.pdf");
+        assert_eq!(records[2].info.planned_destination, "A/Future");
+        assert_eq!(records[0].url, "https://example.org/book.pdf?token=private");
+        replace(&f.root, &f.manager, &after, &before).unwrap();
+        assert_eq!(
+            inspect(&f.root, &f.manager, &before, &after).unwrap(),
+            Evidence::Before
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn journal_requires_queue_context_and_classifies_the_interrupted_step() {
+        use crate::library_journal::{
+            Event, Images, Intent, Resource, Step, append, prepare, prepare_with_downloads,
+            recovery,
+        };
+        use crate::library_mutations::{RecoveryReservation, Reservation};
+        let f = Fixture::new();
+        let (before, after) = f.plan();
+        let guard = Reservation::acquire(&f.root).unwrap();
+        let mut images = Images::default();
+        let intent = Intent {
+            root: f.root.to_str().unwrap().into(),
+            plan_revision: "a".repeat(64),
+            steps: vec![Step::RewriteReferences {
+                resource: Resource::Downloads,
+                before: images.insert(Some(before.clone())).unwrap(),
+                after: images.insert(Some(after.clone())).unwrap(),
+            }],
+        };
+        assert!(prepare(&guard, intent.clone(), &images).is_err());
+        prepare_with_downloads(&guard, intent, &images, Some(&f.manager)).unwrap();
+        append(&guard, Event::BeginStep { index: 0 }).unwrap();
+        drop(guard);
+        let recovery_guard = RecoveryReservation::acquire(&f.root).unwrap();
+        let read = || {
+            serde_json::to_value(
+                recovery::inspect_with_downloads(&recovery_guard, Some(&f.manager)).unwrap(),
+            )
+            .unwrap()
+        };
+        assert_eq!(read()["evidence"], "before");
+        replace(&f.root, &f.manager, &before, &after).unwrap();
+        assert_eq!(read()["evidence"], "after");
+        assert_eq!(read()["stepIndex"], 0);
+    }
+
+    #[test]
+    fn refuses_active_jobs_external_registry_changes_and_stale_images() {
+        let f = Fixture::new();
+        let (before, after) = f.plan();
+        f.manager
+            .change("ready-1", |r| r.info.status = "downloading".into());
+        f.manager.persist().unwrap();
+        assert!(plan(&f.root, &PathRemap::new(vec![("A", "New")]), &f.manager).is_err());
+        assert_eq!(
+            inspect(&f.root, &f.manager, &before, &after).unwrap(),
+            Evidence::Conflict
+        );
+        assert!(replace(&f.root, &f.manager, &before, &after).is_err());
+        f.manager
+            .change("ready-1", |r| r.info.status = "ready".into());
+        f.manager.persist().unwrap();
+        let path = f.manager.1.as_ref().unwrap();
+        let mut disk = read_download_registry(path).unwrap();
+        disk[2].info.error = "external".into();
+        write_download_registry(path, &disk).unwrap();
+        assert!(replace(&f.root, &f.manager, &before, &after).is_err());
+        assert_eq!(
+            read_download_registry(path).unwrap()[2].info.error,
+            "external"
+        );
+        assert_eq!(
+            f.manager.0.lock().unwrap()[0].info.planned_destination,
+            "A/Future"
+        );
+    }
+
+    #[test]
+    fn rejects_snapshot_changes_to_non_destination_fields_and_unbound_jobs() {
+        let f = Fixture::new();
+        let (before, after) = f.plan();
+        let mut forged = decode(&after, &f.root).unwrap();
+        forged.entries[0].status = "paused".into();
+        assert!(replace(&f.root, &f.manager, &before, &encode(&forged).unwrap()).is_err());
+        f.manager
+            .change("ready-1", |r| r.info.catalog_target = None);
+        f.manager.persist().unwrap();
+        assert!(plan(&f.root, &PathRemap::new(vec![("A", "New")]), &f.manager).is_err());
+    }
+}
