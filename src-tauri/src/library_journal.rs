@@ -508,6 +508,7 @@ pub(crate) fn prepare(
                     | Resource::Lists
                     | Resource::ManualMetadata
                     | Resource::Editions
+                    | Resource::Rules
             ) =>
             {
                 let actual = images::capture_resource(root, *resource)?;

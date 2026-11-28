@@ -113,9 +113,17 @@ Atualizado em 2026-11-25. Este arquivo é o ponto de entrada para retomar o dese
 - Capturas Firefox headless 1260×820 do componente isolado com dados fictícios, nos três estilos, inspecionadas; ajustados campos e layout. Não é teste de interação completo no Tauri real, nem validação de todos os estados ou temas claros. Sem instalação ou alterações na biblioteca real.
 - Entrega candidata a merge: fluxo de planejamento somente leitura; executor e writers internos continuam sem IPC de aplicação. Não promete recuperação automática. Próximos passos devem partir da main após merge confirmado, em nova branch funcional.
 
+## 2026-11-28 — regras nativas e migração explícita
+
+- PR #78 mesclado em main (437ff1f); todos os checks remotos Rust/frontend também passaram após o merge. Nova branch feat/native-organization-rules a partir de main, worktree persistente em /home/wesley/Projects/.acervo-rules-worktree (worktrees /tmp anteriores já não existem).
+- Novo módulo organization_rules_store.rs: arquivo 99 - Catálogo/Acervo_Regras_Organizacao.json, envelope v1, 64 KiB, validação compartilhada de regras, leitura sem gravação e rejeição de arquivos simbólicos/corrompidos. Escrita sob Reservation e revisão esperada SHA-256 dos bytes atuais; sem alteração idêntica. IPC load_organization_rules/save_organization_rules.
+- organization-rules-storage.ts e SmartOrganization: arquivo nativo é autoridade; localStorage legado só é consultado se arquivo ausente. Migração ocorre ao clicar Salvar regras; cópia antiga fica intacta. Erros de leitura bloqueiam edição/salvamento, sem reset implícito. O planejador consulta a mesma fonte, e o backend recarrega regras nativas dentro da reserva antes da análise.
+- Resource::Rules integrado a imagens, pré-condição, classificador e adaptador JSON interno; remapeamento mantém critérios, ordem e estado habilitado/desabilitado. Roundtrip restaura bytes originais. Nenhuma execução estrutural habilitada.
+- Validação: 195 testes Rust (+5, incluindo IPC, migração/conflitos, symlink e roundtrip), 66 frontend (+1), build TypeScript/Vite e git diff --check aprovados. Sem teste visual/nativo real ou migração na biblioteca do usuário.
+- Limitações: gravação reutiliza persist_json; não é CAS contra processos externos, sync de diretório é best effort, revisão é dos bytes (não contador monotônico). Se arquivo nativo desaparecer, fallback legado pode retornar regras antigas; não apagar a cópia sem migração/recuperação explícita. Regras não salvas no editor continuam utilizáveis para sugestões independentes. Executor ainda precisa impedir aplicação estrutural enquanto regras legadas relevantes não estiverem migradas.
+
 ## Próximo incremento recomendado
 
-1. Implementar adaptadores da fila e persistência nativa de regras com migração, preservando dados e coordenando mutações. Definir prova de criação de pasta/identidade de subárvore, arquivamento/raízes sobrepostas, invalidação de tokens manuais e testes de falhas antes de habilitar execução. Integrar prévia mínima ao frontend e revisar possibilidade de entrega funcional somente leitura.
-2. Completar política de colisões com arquivos físicos projetados e coordenação da fila/regras. Considerar persistência nativa de regras com migração testada, preservando dados do usuário.
-3. Desenhar journal e executor com recuperação idempotente e testes de falhas; manter aplicação estrutural indisponível até os critérios de segurança.
-4. Integrar prévia ao editor visual, com estado explícito de dados não analisados, bloqueios e comparação de estrutura. Validar etapa 1 nativamente e nos três temas.
+1. Adaptador da fila de downloads, coordenando mudanças de estado e registro persistido com journal; bloquear destinos afetados ambíguos e preservar histórico. Depois integrar execução e compensação por etapas com provas de criação e identidade de subárvore, arquivamento, raiz sobreposta e invalidação de tokens manuais.
+2. Completar política de colisões com arquivos físicos projetados e testes de falhas.
+3. Avançar editor visual: árvore interativa, arraste, rascunhos, comparação e validação nativa dos três temas. Entregas concretas por PR/merge, a partir da main atualizada.

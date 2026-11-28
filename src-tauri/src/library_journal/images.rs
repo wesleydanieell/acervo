@@ -170,6 +170,9 @@ pub(super) fn verify(dir: &Path, steps: &[Step]) -> Result<(), String> {
 /// database file: WAL/transaction semantics need a dedicated logical snapshot.
 #[allow(dead_code)]
 pub(crate) fn capture_json(root: &Path, resource: Resource) -> Result<Option<Vec<u8>>, String> {
+    if matches!(resource, Resource::Rules) {
+        return crate::organization_rules_store::read_bytes(root);
+    }
     let name = json_name(resource)?;
     let Some(service) = crate::library_editions::service(root)? else {
         return Ok(None);
@@ -194,6 +197,7 @@ pub(super) fn json_name(resource: Resource) -> Result<&'static str, String> {
         Resource::Lists => "Acervo_Listas.json",
         Resource::ManualMetadata => "Acervo_Metadados_Manuais.json",
         Resource::Editions => "Acervo_Edicoes.json",
+        Resource::Rules => crate::organization_rules_store::FILE,
         _ => return Err("Recurso exige adaptador de snapshot próprio.".into()),
     })
 }

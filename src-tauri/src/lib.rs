@@ -27,6 +27,7 @@ mod noctalia;
 mod opds_parser;
 mod opds_source;
 mod organization;
+mod organization_rules_store;
 mod repository_index;
 mod smart_organization;
 mod source_browser;
@@ -829,6 +830,8 @@ pub fn run() {
         move_book,
         move_books,
         smart_organization::validate_organization_rules,
+        organization_rules_store::load_organization_rules,
+        organization_rules_store::save_organization_rules,
         smart_organization::preview_smart_organization,
         smart_organization::apply_smart_organization,
         organization::preview_organization,

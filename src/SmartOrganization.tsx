@@ -3,43 +3,51 @@ import {invoke} from "@tauri-apps/api/core";
 import {ArrowRight,Check,RefreshCw,Search,X,Plus,Save,Trash2} from "lucide-react";
 import {isServiceCatalogPath} from "./prompt-folder-selection";
 
-import {defaultRules,encodeRules,newRule,parseRules,ruleStorageKey,type CustomRule,type OrganizationRules as Rules} from "./organization-rules";
+import {defaultRules,newRule,type CustomRule,type OrganizationRules as Rules} from "./organization-rules";
+import {loadRules,saveRules} from "./organization-rules-storage";
 type Suggestion={source:string;destination:string;target:string;bytes:number;modifiedMs:number|null;reason:string;workId:number|null;blocked:string|null};
 type Preview={items:Suggestion[];total:number;warnings:string[]};
 type Applied={moved:string[];errors:string[];notAttempted:number};
 export function SmartOrganization({root,folders,onClose,onChanged}:{root:string;folders:string[];onClose:()=>void;onChanged:()=>Promise<void>}){
   const dialog=useRef<HTMLDialogElement>(null);
-  const [stored]=useState(()=>{
-    try{return {rules:parseRules(localStorage.getItem(ruleStorageKey(root))),error:""};}
-    catch(failure){return {rules:defaultRules(),error:String(failure)};}
-  });
-  const [rules,setRules]=useState<Rules>(stored.rules);
-  const [saved,setSaved]=useState(()=>JSON.stringify(stored.rules));
+  const [rules,setRules]=useState<Rules>(defaultRules);
+  const [saved,setSaved]=useState("");
+  const [revision,setRevision]=useState<string|null>(null);
+  const [legacy,setLegacy]=useState(false);
+  const [ready,setReady]=useState(false);
   const [saveNotice,setSaveNotice]=useState("");
   const [preview,setPreview]=useState<Preview|null>(null);
   const [selected,setSelected]=useState<Set<string>>(new Set());
-  const [error,setError]=useState(stored.error);
+  const [error,setError]=useState("");
   const [result,setResult]=useState<Applied|null>(null);
   const [busy,setBusy]=useState(false);
   const lock=useRef(false);
   const active=useRef(true);
   useEffect(()=>{active.current=true;dialog.current?.showModal();return()=>{active.current=false;};},[]);
+  useEffect(()=>{
+    let cancelled=false;
+    setReady(false);setError("");
+    void loadRules(root).then(value=>{
+      if(cancelled)return;
+      setRules(value.rules);setSaved(JSON.stringify(value.rules));setRevision(value.revision);setLegacy(value.legacy);setReady(true);
+    }).catch(failure=>{if(!cancelled)setError(String(failure));});
+    return()=>{cancelled=true;};
+  },[root]);
   const change=(next:Rules)=>{setRules(next);setPreview(null);setSelected(new Set());setError("");setResult(null);setSaveNotice("");};
   const editRule=(index:number,patch:Partial<CustomRule>)=>change({...rules,custom:rules.custom.map((rule,i)=>i===index?{...rule,...patch}:rule)});
   const save=async()=>{
-    if(lock.current)return;
+    if(lock.current||!ready)return;
     lock.current=true;setBusy(true);setError("");setSaveNotice("");
     try{
-      await invoke("validate_organization_rules",{rules});
-      localStorage.setItem(ruleStorageKey(root),encodeRules(rules));
-      if(active.current){setSaved(JSON.stringify(rules));setSaveNotice("Regras salvas nesta biblioteca.");}
+      const stored=await saveRules(root,rules,revision);
+      if(active.current){setRules(stored.rules);setRevision(stored.revision);setLegacy(false);setSaved(JSON.stringify(stored.rules));setSaveNotice("Regras salvas nesta biblioteca.");}
     }catch(failure){if(active.current)setError(String(failure));}
     finally{lock.current=false;if(active.current)setBusy(false);}
   };
   const allowed=preview?.items.filter(item=>!item.blocked)??[];
   const valid=(rules.catalog||rules.format!==null||rules.custom.some(rule=>rule.enabled))&&(rules.format===null||rules.destination!==null);
   const run=async(apply:boolean)=>{
-    if(lock.current||!valid)return;
+    if(lock.current||!valid||!ready)return;
     lock.current=true;setBusy(true);setError("");setResult(null);
     try{
       if(apply){
@@ -59,6 +67,8 @@ export function SmartOrganization({root,folders,onClose,onChanged}:{root:string;
   return <dialog ref={dialog} className="download-picker glass-panel organize-modal smart-organization" aria-labelledby="smart-title" onCancel={e=>{e.preventDefault();if(!lock.current)onClose();}}>
     <div className="download-picker-header"><div><h2 id="smart-title">Organizar biblioteca</h2><p title={root}>{root}</p></div><button className="icon-button" disabled={busy} aria-label="Fechar" onClick={onClose}><X size={19}/></button></div>
     <div className="download-picker-body organization-body">
+      {!ready&&!error&&<p role="status">Carregando regras da biblioteca…</p>}
+      <fieldset className="rules-fields" disabled={!ready||busy}>
       <label className="organization-approval"><input type="checkbox" disabled={busy} checked={rules.catalog} onChange={e=>change({...rules,catalog:e.target.checked})}/> Usar destinos cadastrados no catálogo</label>
       <label>Regra para livros sem associação
         <select className="download-name-select" disabled={busy} value={rules.format??""} onChange={e=>change({...rules,format:e.target.value||null,destination:e.target.value?"":null})}>
@@ -82,9 +92,10 @@ export function SmartOrganization({root,folders,onClose,onChanged}:{root:string;
           </div>
           <label>Destino<select className="download-name-select" disabled={busy} value={rule.destination} onChange={e=>editRule(index,{destination:e.target.value})}><option value="">Raiz da biblioteca</option>{rule.destination&&!selectableFolders.includes(rule.destination)&&<option value={rule.destination}>{rule.destination} (indisponível)</option>}{selectableFolders.map(folder=><option key={folder}>{folder}</option>)}</select></label>
         </article>)}
-        <div className="smart-review-head"><small>{saveNotice||(saved!==JSON.stringify(rules)?"Alterações não salvas":"")}</small><button className="button secondary" disabled={busy} onClick={()=>void save()}><Save size={15}/> Salvar regras</button></div>
+        <div className="smart-review-head"><small>{saveNotice||(legacy?"Regras antigas · salvar para migrar":saved!==JSON.stringify(rules)?"Alterações não salvas":"")}</small><button className="button secondary" disabled={busy} onClick={()=>void save()}><Save size={15}/> Salvar regras</button></div>
       </section>
       <button className="button secondary full" disabled={!valid||busy} onClick={()=>void run(false)}><Search size={16}/> Gerar prévia</button>
+      </fieldset>
       {error&&<p role="alert" className="download-error">{error}</p>}
       {result&&<div role="status" className="organization-review"><strong>{result.moved.length} arquivo(s) movido(s)</strong>{!!result.moved.length&&<details><summary>Ver arquivos movidos</summary>{result.moved.map(path=><small key={path} title={path}>{path}</small>)}</details>}{result.errors.map(item=><p className="download-error" key={item}>{item}</p>)}{!!result.notAttempted&&<p>{result.notAttempted} movimentação(ões) não iniciada(s). Gere outra prévia.</p>}</div>}
       {preview&&<div className="organization-review">
@@ -97,6 +108,6 @@ export function SmartOrganization({root,folders,onClose,onChanged}:{root:string;
         </label>)}</div>
       </div>}
     </div>
-    <div className="download-picker-footer"><button className="button secondary" disabled={busy} onClick={onClose}>Fechar</button><button className="button primary" disabled={busy||!selected.size} onClick={()=>void run(true)}>{busy?<RefreshCw size={16} className="spinning"/>:<Check size={16}/>} Mover {selected.size} arquivo(s)</button></div>
+    <div className="download-picker-footer"><button className="button secondary" disabled={busy} onClick={onClose}>Fechar</button><button className="button primary" disabled={!ready||busy||!selected.size} onClick={()=>void run(true)}>{busy?<RefreshCw size={16} className="spinning"/>:<Check size={16}/>} Mover {selected.size} arquivo(s)</button></div>
   </dialog>;
 }

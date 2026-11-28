@@ -90,7 +90,7 @@ impl CustomRule {
     }
 }
 
-fn validate_rules(rules: &Rules) -> Result<(), String> {
+pub(crate) fn validate_rules(rules: &Rules) -> Result<(), String> {
     if rules.custom.len() > 20 {
         return Err("Limite de 20 regras personalizadas.".into());
     }
@@ -155,6 +155,31 @@ fn validate_rules(rules: &Rules) -> Result<(), String> {
         _ => return Err("Regra de formato incompleta.".into()),
     }
     Ok(())
+}
+
+/// Remap persisted destinations without changing criteria, priority or enabled state.
+pub(crate) fn remap_rules(
+    rules: &Rules,
+    remap: &crate::library_reference_impact::PathRemap<'_>,
+) -> Result<Option<Rules>, String> {
+    validate_rules(rules)?;
+    let mut next = rules.clone();
+    let mut changed = false;
+    let mut update = |destination: &mut String| -> Result<(), String> {
+        if let Some(change) = remap.map(destination)? {
+            *destination = change.after;
+            changed = true;
+        }
+        Ok(())
+    };
+    if let Some(destination) = &mut next.destination {
+        update(destination)?;
+    }
+    for rule in &mut next.custom {
+        update(&mut rule.destination)?;
+    }
+    validate_rules(&next)?;
+    Ok(changed.then_some(next))
 }
 
 /// Preview persisted rule destinations, including disabled rules that may be enabled later.

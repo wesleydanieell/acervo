@@ -29,3 +29,11 @@ export function newRule(existing:CustomRule[]):CustomRule{
   while(names.has("regra "+index))index++;
   return {name:"Regra "+index,enabled:true,format:"",author:"",language:"",publisher:"",destination:""};
 }
+
+export type StoredRules={rules:OrganizationRules;revision:string};
+export type LoadedRules={rules:OrganizationRules;revision:string|null;legacy:boolean};
+export function resolveStoredRules(native:StoredRules|null,readLegacy:()=>string|null):LoadedRules{
+  if(native!==null)return {...native,legacy:false};
+  const raw=readLegacy();
+  return {rules:parseRules(raw),revision:null,legacy:raw!==null};
+}
